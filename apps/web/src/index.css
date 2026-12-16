@@ -1,0 +1,127 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Inter", "Google Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root {
+  /* Gmail Material 3 Light Palette */
+  --surface-shell: #f6f8fc;
+  --surface-sidebar: #f6f8fc;
+  --surface-list: #ffffff;
+  --surface-canvas: #ffffff;
+  --surface-elevated: #eaf1fb;
+  --surface-search: #eaf1fb;
+  --surface-row-read: #f2f6fc;
+  --surface-row-selected: #e8f0fe;
+  --surface-nav-active: #d3e3fd;
+  --surface-compose: #c2e7ff;
+  --surface-compose-hover: #b3dfff;
+  --surface-composer-bar: #f2f6fc;
+
+  --ink-primary: #1f1f1f;
+  --ink-secondary: #444746;
+  --ink-muted: #5f6368;
+  --ink-nav-active: #041e49;
+  --ink-compose: #001d35;
+
+  --hairline: #e1e5ec;
+  --accent: #0b57d0;
+  --accent-hover: #0842a0;
+}
+
+.dark {
+  /* Gmail Dark Graphite Palette */
+  --surface-shell: #111113;
+  --surface-sidebar: #111113;
+  --surface-list: #1b1b1f;
+  --surface-canvas: #1b1b1f;
+  --surface-elevated: #28292e;
+  --surface-search: #28292e;
+  --surface-row-read: #16161a;
+  --surface-row-selected: #1c2c47;
+  --surface-nav-active: #004a77;
+  --surface-compose: #c2e7ff;
+  --surface-compose-hover: #d2edff;
+  --surface-composer-bar: #28292e;
+
+  --ink-primary: #e3e3e3;
+  --ink-secondary: #c4c7c5;
+  --ink-muted: #9aa0a6;
+  --ink-nav-active: #c2e7ff;
+  --ink-compose: #001d35;
+
+  --hairline: rgba(255, 255, 255, 0.09);
+  --accent: #0b57d0;
+  --accent-hover: #1a73e8;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  font-family: var(--font-sans);
+  background: var(--surface-shell);
+  color: var(--ink-primary);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle Gmail-like scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(95, 99, 104, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(95, 99, 104, 0.45);
+}
+
+/* TipTap editor clean prose styling */
+.ProseMirror {
+  outline: none;
+  min-height: 180px;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.ProseMirror p {
+  margin: 0.35em 0;
+}
+
+.ProseMirror ul {
+  list-style: disc;
+  padding-left: 1.25rem;
+}
+
+.ProseMirror ol {
+  list-style: decimal;
+  padding-left: 1.25rem;
+}
+
+.ProseMirror blockquote {
+  border-left: 2px solid var(--hairline);
+  padding-left: 0.75rem;
+  color: var(--ink-secondary);
+  margin: 0.5rem 0;
+}
+
+.ProseMirror a {
+  color: var(--accent);
+  text-decoration: underline;
+}

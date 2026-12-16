@@ -1,0 +1,29 @@
+# ==============================================================================
+# Template DNS Cloudflare untuk Setiap Domain Bisnis (Contoh: bisnisA.com)
+# PENTING: Semua record email (MX, TXT, DKIM CNAME) harus DNS ONLY (Grey Cloud)!
+# ==============================================================================
+
+# 1. MX Records (Inbound → Cloudflare Email Routing)
+#    Catatan: Cloudflare akan membuat ini otomatis saat Anda mengaktifkan Email Routing.
+#    Arahkan "Catch-all address" di Cloudflare Email Routing → "Send to a Worker" → multibiz-edge-mail-worker
+@        MX    13   route1.mx.cloudflare.net
+@        MX    69   route2.mx.cloudflare.net
+@        MX    86   route3.mx.cloudflare.net
+
+# 2. SPF Record (HANYA BOLEH 1 BARIS v=spf1 PER DOMAIN!)
+#    Pilih SATU sesuai penyedia Outbound Relay Anda:
+#    [Jika pakai Brevo]:
+@        TXT   "v=spf1 include:_spf.mx.cloudflare.net include:spf.brevo.com ~all"
+#    [Jika pakai SMTP2GO]:
+# @      TXT   "v=spf1 include:_spf.mx.cloudflare.net include:spf.smtp2go.com ~all"
+#    [Jika pakai Resend — SPF Resend dipasang di subdomain `send`, root cukup Cloudflare]:
+# @      TXT   "v=spf1 include:_spf.mx.cloudflare.net ~all"
+# send   TXT   "v=spf1 include:amazonses.com ~all"
+
+# 3. DKIM Record (Salin persis dari dashboard Resend / Brevo / SMTP2GO / Amazon SES)
+#    Pastikan Proxy Status = DNS Only (awan abu-abu)
+# resend._domainkey   TXT    "p=MIGfMA0GCSqGSIb3DQEBAQUAA4..."
+
+# 4. DMARC Record (Wajib untuk reputasi Gmail/Outlook)
+#    Minggu 1 pakai p=none untuk observasi; setelah lulus tes naikkan ke p=quarantine
+_dmarc   TXT   "v=DMARC1; p=quarantine; pct=100; adkim=r; aspf=r; rua=mailto:dmarc@bisnisA.com"

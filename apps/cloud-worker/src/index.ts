@@ -1,0 +1,2143 @@
+import { Hono } from 'hono';
+import {
+  bulkThreadRequestSchema,
+  createBusinessSchema,
+  createIdentityInputSchema,
+  createLabelSchema,
+  parseSearchQuery,
+  sendEmailRequestSchema,
+  testProviderSchema,
+  updateBusinessSchema,
+  updateIdentityInputSchema,
+  updateLabelSchema,
+  upsertDraftSchema,
+  upsertProviderSchema,
+  type AttachmentDTO,
+  type AuthResults,
+  type AuthStatusDTO,
+  type BusinessDTO,
+  type ContactDTO,
+  type DraftDTO,
+  type EmailAddress,
+  type IdentityDTO,
+  type LabelDTO,
+  type MailFolder,
+  type MessageDTO,
+  type OriginalMessageDTO,
+  type OutboundProviderSummaryDTO,
+  type ProviderType,
+  type SendEmailResponse,
+  type StorageMode,
+  type SyncStatusDTO,
+  type ThreadDetailDTO,
+  type ThreadListResponse,
+  type ThreadSummaryDTO,
+  type UpsertProviderInput,
+} from '@multibiz/shared';
+import { deleteBlob, getBlob, putBlob, resolveStorageMode } from './blobs.js';
+import {
+  createSessionToken,
+  decryptJson,
+  deriveSessionSigningKey,
+  encryptJson,
+  getCookieValue,
+  hashClientIp,
+  SESSION_COOKIE_NAME,
+  verifyAdminPassword,
+  verifySessionToken,
+} from './crypto.js';
+import { checkDomainDnsCloud } from './dns.js';
+import { handleCloudInboundEmail } from './email-handler.js';
+import {
+  dispatchCloudOutbound,
+  htmlToPlainText,
+  normalizeReplySubject,
+  verifyCloudProvider,
+  type CloudOutboundAttachment,
+  type CloudOutboundEmail,
+} from './outbound.js';
+import {
+  recalculateThreadStatsD1,
+  resolveOrCreateThreadD1,
+  sanitizeFilename,
+} from './threading.js';
+import type {
+  CloudEnv,
+  DecryptedCloudProviderConfig,
+  IncomingEmailMessage,
+} from './types.js';
+
+function safeJson<T>(raw: string, fallback: T): T {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function slugify(name: string): string {
+  const s = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return s.length >= 2 ? s : `biz-${crypto.randomUUID().slice(0, 6)}`;
+}
+
+function escapeFtsTerm(term: string): string {
+  const tokens = term
+    .split(/\s+/)
+    .map((t) => t.replace(/"/g, '').trim())
+    .filter(Boolean);
+  return tokens.map((t) => `"${t}"`).join(' ');
+}
+
+const LOGIN_MAX_FAILURES = 5;
+const LOGIN_WINDOW_SEC = 15 * 60; // 15 minutes
+const LOGIN_LOCKOUT_SEC = 15 * 60; // 15 minutes
+const SAFE_INLINE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+async function getSessionSigningKey(env: CloudEnv): Promise<string> {
+  return deriveSessionSigningKey(env.SESSION_SECRET, env.APP_MASTER_KEY);
+}
+
+function getClientIp(req: Request): string {
+  const cfIp = req.headers.get('cf-connecting-ip')?.trim();
+  if (cfIp) return cfIp;
+  const xff = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
+  if (xff) return xff;
+  return 'unknown';
+}
+
+async function isSessionRevoked(db: D1Database, sessionId: string): Promise<boolean> {
+  try {
+    const row = await db
+      .prepare(`SELECT session_id FROM revoked_sessions WHERE session_id = ? LIMIT 1`)
+      .bind(sessionId)
+      .first<{ session_id: string }>();
+    return Boolean(row);
+  } catch {
+    // Graceful fallback only if migration 0002 has not been applied yet
+    return false;
+  }
+}
+
+async function verifyActiveSession(
+  env: CloudEnv,
+  cookieHeader: string | undefined,
+): Promise<{ authenticated: boolean; sessionId?: string; expiresAt?: number }> {
+  const signingKey = await getSessionSigningKey(env);
+  if (!signingKey) return { authenticated: false };
+  const token = getCookieValue(cookieHeader, SESSION_COOKIE_NAME);
+  const verified = await verifySessionToken(token, signingKey);
+  if (!verified.valid || !verified.sessionId) {
+    return { authenticated: false };
+  }
+  if (await isSessionRevoked(env.DB, verified.sessionId)) {
+    return { authenticated: false };
+  }
+  return {
+    authenticated: true,
+    sessionId: verified.sessionId,
+    expiresAt: verified.expiresAt,
+  };
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
+async function summarizeProvider(
+  row: {
+    id: string;
+    provider_type: ProviderType;
+    encrypted_config: string;
+    iv: string;
+    auth_tag: string;
+    dkim_selector: string | null;
+    is_verified: number;
+    last_tested_at: string | null;
+  },
+  masterKeyHex: string,
+): Promise<OutboundProviderSummaryDTO> {
+  let summaryLabel: string = row.provider_type.toUpperCase();
+  try {
+    const cfg = await decryptJson<DecryptedCloudProviderConfig>(
+      row.encrypted_config,
+      row.iv,
+      row.auth_tag,
+      masterKeyHex,
+    );
+    if (cfg.providerType === 'brevo') {
+      summaryLabel = `Brevo API (${cfg.apiKey.slice(0, 5)}••••)`;
+    } else if (cfg.providerType === 'smtp2go') {
+      summaryLabel = `SMTP2GO API (${cfg.apiKey.slice(0, 5)}••••)`;
+    } else if (cfg.providerType === 'resend') {
+      summaryLabel = `Resend API (${cfg.apiKey.slice(0, 5)}••••)`;
+    } else if (cfg.providerType === 'custom_http') {
+      const host = new URL(cfg.endpointUrl).host;
+      summaryLabel = `Custom HTTP (${host})`;
+    } else if (cfg.providerType === 'smtp') {
+      summaryLabel = `SMTP (${cfg.host}:${cfg.port})`;
+    }
+  } catch {
+    summaryLabel = `${row.provider_type.toUpperCase()} (encrypted)`;
+  }
+
+  return {
+    id: row.id,
+    providerType: row.provider_type,
+    dkimSelector: row.dkim_selector ?? 'default',
+    isVerified: row.is_verified === 1,
+    lastTestedAt: row.last_tested_at,
+    summaryLabel,
+  };
+}
+
+async function saveEncryptedProviderD1(
+  env: CloudEnv,
+  businessId: string,
+  input: UpsertProviderInput,
+): Promise<OutboundProviderSummaryDTO> {
+  let secretObj: DecryptedCloudProviderConfig;
+  if (input.providerType === 'brevo') {
+    secretObj = { providerType: 'brevo', apiKey: input.apiKey };
+  } else if (input.providerType === 'smtp2go') {
+    secretObj = { providerType: 'smtp2go', apiKey: input.apiKey };
+  } else if (input.providerType === 'resend') {
+    secretObj = { providerType: 'resend', apiKey: input.apiKey };
+  } else if (input.providerType === 'custom_http') {
+    secretObj = {
+      providerType: 'custom_http',
+      endpointUrl: input.endpointUrl,
+      authHeaderName: input.authHeaderName,
+      authHeaderPrefix: input.authHeaderPrefix,
+      apiKey: input.apiKey,
+      payloadFormat: input.payloadFormat,
+    };
+  } else {
+    secretObj = {
+      providerType: 'smtp',
+      host: input.host,
+      port: input.port,
+      secure: input.secure,
+      user: input.user,
+      pass: input.pass,
+    };
+  }
+
+  const blob = await encryptJson(secretObj, env.APP_MASTER_KEY);
+  const existing = await env.DB.prepare(
+    `SELECT id FROM outbound_providers WHERE business_id = ?`,
+  )
+    .bind(businessId)
+    .first<{ id: string }>();
+
+  const id = existing?.id ?? `prov_${crypto.randomUUID()}`;
+
+  if (existing) {
+    await env.DB.prepare(
+      `UPDATE outbound_providers
+       SET provider_type = ?, encrypted_config = ?, iv = ?, auth_tag = ?,
+           dkim_selector = ?, is_verified = 0,
+           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       WHERE id = ?`,
+    )
+      .bind(
+        input.providerType,
+        blob.encryptedConfig,
+        blob.iv,
+        blob.authTag,
+        input.dkimSelector,
+        id,
+      )
+      .run();
+  } else {
+    await env.DB.prepare(
+      `INSERT INTO outbound_providers (
+        id, business_id, provider_type, encrypted_config, iv, auth_tag, dkim_selector
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        id,
+        businessId,
+        input.providerType,
+        blob.encryptedConfig,
+        blob.iv,
+        blob.authTag,
+        input.dkimSelector,
+      )
+      .run();
+  }
+
+  const saved = await env.DB.prepare(`SELECT * FROM outbound_providers WHERE id = ?`)
+    .bind(id)
+    .first<{
+      id: string;
+      provider_type: ProviderType;
+      encrypted_config: string;
+      iv: string;
+      auth_tag: string;
+      dkim_selector: string | null;
+      is_verified: number;
+      last_tested_at: string | null;
+    }>();
+
+  return summarizeProvider(saved!, env.APP_MASTER_KEY);
+}
+
+export function createCloudApp(fetchImpl: typeof fetch = fetch) {
+  const app = new Hono<{ Bindings: CloudEnv }>();
+
+  // Security headers + Origin CSRF defense-in-depth on all API responses
+  app.use('/api/*', async (c, next) => {
+    // Defense-in-depth CSRF check for browser state-mutating requests
+    if (MUTATING_METHODS.has(c.req.method.toUpperCase())) {
+      const requestOrigin = new URL(c.req.url).origin;
+      const originHeader = c.req.header('origin')?.trim();
+      const fetchSite = c.req.header('sec-fetch-site')?.trim().toLowerCase();
+
+      if (originHeader && originHeader !== requestOrigin) {
+        return c.json(
+          { error: 'CSRF_ORIGIN_MISMATCH', message: 'Cross-origin request blocked' },
+          403,
+        );
+      }
+      if (fetchSite === 'cross-site') {
+        return c.json(
+          { error: 'CSRF_CROSS_SITE_BLOCKED', message: 'Cross-site request blocked' },
+          403,
+        );
+      }
+    }
+
+    await next();
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('X-Frame-Options', 'DENY');
+    c.header('Referrer-Policy', 'no-referrer');
+    c.header('Cache-Control', 'no-store');
+    if (new URL(c.req.url).protocol === 'https:') {
+      c.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+  });
+
+  // Public health endpoint
+  app.get('/api/health', (c) =>
+    c.json({
+      ok: true,
+      mode: 'cloud',
+      storageMode: resolveStorageMode(c.env),
+      timestamp: new Date().toISOString(),
+    }),
+  );
+
+  // --- Cloud Authentication (HttpOnly HMAC-Signed Cookie + D1 Rate Limit + Server-Side Revocation) ---
+
+  app.get('/api/auth/me', async (c) => {
+    const session = await verifyActiveSession(c.env, c.req.header('cookie'));
+    const dto: AuthStatusDTO = {
+      authRequired: true,
+      authenticated: session.authenticated,
+      mode: 'cloud',
+    };
+    return c.json(dto);
+  });
+
+  app.post('/api/auth/login', async (c) => {
+    const signingKey = await getSessionSigningKey(c.env);
+    if (!c.env.ADMIN_PASSWORD || !signingKey) {
+      return c.json(
+        {
+          error: 'SERVER_NOT_CONFIGURED',
+          message:
+            'Set ADMIN_PASSWORD and APP_MASTER_KEY via wrangler secret put before logging in.',
+        },
+        503,
+      );
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const ipHash = await hashClientIp(getClientIp(c.req.raw), signingKey);
+
+    // Check IP lockout window
+    let currentLimit: { failed_count: number; first_failed_at: number; locked_until: number } | null =
+      null;
+    try {
+      currentLimit = await c.env.DB.prepare(
+        `SELECT failed_count, first_failed_at, locked_until FROM login_rate_limits WHERE ip_hash = ?`,
+      )
+        .bind(ipHash)
+        .first<{ failed_count: number; first_failed_at: number; locked_until: number }>();
+    } catch {
+      currentLimit = null;
+    }
+
+    if (currentLimit && currentLimit.locked_until > nowSec) {
+      const retryAfter = Math.max(1, currentLimit.locked_until - nowSec);
+      c.header('Retry-After', String(retryAfter));
+      return c.json(
+        {
+          error: 'TOO_MANY_ATTEMPTS',
+          message: `Too many failed login attempts. Try again in ${Math.ceil(retryAfter / 60)} minute(s).`,
+        },
+        429,
+      );
+    }
+
+    let body: { password?: string };
+    try {
+      body = (await c.req.json()) as { password?: string };
+    } catch {
+      return c.json({ error: 'INVALID_JSON' }, 400);
+    }
+
+    const ok = await verifyAdminPassword(body.password ?? '', c.env.ADMIN_PASSWORD);
+    if (!ok) {
+      try {
+        const withinWindow =
+          currentLimit !== null && nowSec - currentLimit.first_failed_at <= LOGIN_WINDOW_SEC;
+        const nextCount = withinWindow && currentLimit ? currentLimit.failed_count + 1 : 1;
+        const firstFailed = withinWindow && currentLimit ? currentLimit.first_failed_at : nowSec;
+        const lockedUntil = nextCount >= LOGIN_MAX_FAILURES ? nowSec + LOGIN_LOCKOUT_SEC : 0;
+
+        await c.env.DB.prepare(
+          `INSERT INTO login_rate_limits (ip_hash, failed_count, first_failed_at, locked_until)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(ip_hash) DO UPDATE SET
+             failed_count = excluded.failed_count,
+             first_failed_at = excluded.first_failed_at,
+             locked_until = excluded.locked_until`,
+        )
+          .bind(ipHash, nextCount, firstFailed, lockedUntil)
+          .run();
+
+        if (lockedUntil > nowSec) {
+          c.header('Retry-After', String(LOGIN_LOCKOUT_SEC));
+          return c.json(
+            {
+              error: 'TOO_MANY_ATTEMPTS',
+              message: 'Too many failed login attempts. Try again in 15 minutes.',
+            },
+            429,
+          );
+        }
+      } catch {
+        // Ignore if rate-limit table is unavailable
+      }
+      return c.json({ error: 'INVALID_CREDENTIALS', message: 'Incorrect password' }, 401);
+    }
+
+    // Clear failed login record & purge expired revocations opportunistically
+    try {
+      await c.env.DB.batch([
+        c.env.DB.prepare(`DELETE FROM login_rate_limits WHERE ip_hash = ?`).bind(ipHash),
+        c.env.DB.prepare(`DELETE FROM revoked_sessions WHERE expires_at < ?`).bind(nowSec),
+      ]);
+    } catch {
+      // Ignore if migration 0002 is pending
+    }
+
+    const created = await createSessionToken(signingKey, nowSec);
+    const isHttps = new URL(c.req.url).protocol === 'https:';
+    const cookieParts = [
+      `${SESSION_COOKIE_NAME}=${encodeURIComponent(created.token)}`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Lax',
+      `Max-Age=${7 * 24 * 60 * 60}`,
+    ];
+    if (isHttps) cookieParts.push('Secure');
+
+    c.header('Set-Cookie', cookieParts.join('; '));
+    return c.json({ ok: true, authenticated: true });
+  });
+
+  app.post('/api/auth/logout', async (c) => {
+    // Immediately revoke current session server-side so stolen cookies cannot be replayed
+    const session = await verifyActiveSession(c.env, c.req.header('cookie'));
+    if (session.authenticated && session.sessionId && session.expiresAt) {
+      try {
+        await c.env.DB.prepare(
+          `INSERT OR REPLACE INTO revoked_sessions (session_id, expires_at) VALUES (?, ?)`,
+        )
+          .bind(session.sessionId, session.expiresAt)
+          .run();
+      } catch {
+        // Ignore if migration 0002 is pending
+      }
+    }
+
+    const isHttps = new URL(c.req.url).protocol === 'https:';
+    const parts = [
+      `${SESSION_COOKIE_NAME}=`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Lax',
+      'Max-Age=0',
+    ];
+    if (isHttps) parts.push('Secure');
+    c.header('Set-Cookie', parts.join('; '));
+    return c.json({ ok: true });
+  });
+
+  // Protect all remaining /api/* endpoints
+  app.use('/api/*', async (c, next) => {
+    const p = c.req.path;
+    if (p === '/api/health' || p.startsWith('/api/auth/')) {
+      return next();
+    }
+    const signingKey = await getSessionSigningKey(c.env);
+    if (!c.env.ADMIN_PASSWORD || !signingKey) {
+      return c.json(
+        { error: 'SERVER_NOT_CONFIGURED', message: 'ADMIN_PASSWORD secret is not set' },
+        503,
+      );
+    }
+    const session = await verifyActiveSession(c.env, c.req.header('cookie'));
+    if (!session.authenticated) {
+      return c.json({ error: 'UNAUTHORIZED', message: 'Please sign in' }, 401);
+    }
+    return next();
+  });
+
+  // --- Businesses & Identities ---
+
+  app.get('/api/businesses', async (c) => {
+    const bizRes = await c.env.DB.prepare(
+      `SELECT b.*,
+        COALESCE((SELECT SUM(t.unread_count) FROM threads t WHERE t.business_id = b.id AND t.folder = 'inbox'), 0) AS unread_count
+       FROM businesses b
+       ORDER BY b.is_system ASC, b.created_at ASC`,
+    ).all<{
+      id: string;
+      name: string;
+      slug: string;
+      domain: string;
+      color: string;
+      is_active: number;
+      is_system: number;
+      unread_count: number;
+    }>();
+
+    const idRes = await c.env.DB.prepare(
+      `SELECT * FROM identities ORDER BY is_default DESC, created_at ASC`,
+    ).all<{
+      id: string;
+      business_id: string;
+      email: string;
+      display_name: string;
+      reply_to: string | null;
+      signature_html: string;
+      signature_text: string;
+      is_default: number;
+    }>();
+
+    const provRes = await c.env.DB.prepare(`SELECT * FROM outbound_providers`).all<{
+      id: string;
+      business_id: string;
+      provider_type: ProviderType;
+      encrypted_config: string;
+      iv: string;
+      auth_tag: string;
+      dkim_selector: string | null;
+      is_verified: number;
+      last_tested_at: string | null;
+    }>();
+
+    const idsByBiz = new Map<string, IdentityDTO[]>();
+    for (const r of idRes.results ?? []) {
+      const list = idsByBiz.get(r.business_id) ?? [];
+      list.push({
+        id: r.id,
+        businessId: r.business_id,
+        email: r.email,
+        displayName: r.display_name,
+        replyTo: r.reply_to,
+        signatureHtml: r.signature_html,
+        signatureText: r.signature_text,
+        isDefault: r.is_default === 1,
+      });
+      idsByBiz.set(r.business_id, list);
+    }
+
+    const provByBiz = new Map<string, OutboundProviderSummaryDTO>();
+    for (const p of provRes.results ?? []) {
+      provByBiz.set(p.business_id, await summarizeProvider(p, c.env.APP_MASTER_KEY));
+    }
+
+    const items: BusinessDTO[] = (bizRes.results ?? []).map((b) => ({
+      id: b.id,
+      name: b.name,
+      slug: b.slug,
+      domain: b.domain,
+      color: b.color,
+      isActive: b.is_active === 1,
+      isSystem: b.is_system === 1,
+      unreadCount: b.unread_count,
+      identities: idsByBiz.get(b.id) ?? [],
+      provider: provByBiz.get(b.id) ?? null,
+    }));
+
+    return c.json({ items });
+  });
+
+  app.post('/api/businesses', async (c) => {
+    const parsed = createBusinessSchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+
+    const d = parsed.data;
+    const bizId = `biz_${crypto.randomUUID()}`;
+    const slug = d.slug ?? slugify(d.name);
+
+    try {
+      await c.env.DB.prepare(
+        `INSERT INTO businesses (id, name, slug, domain, color, is_active, is_system)
+         VALUES (?, ?, ?, ?, ?, 1, 0)`,
+      )
+        .bind(bizId, d.name, slug, d.domain, d.color)
+        .run();
+
+      const identities: IdentityDTO[] = [];
+      if (d.defaultIdentity) {
+        const idId = `id_${crypto.randomUUID()}`;
+        await c.env.DB.prepare(
+          `INSERT INTO identities (
+            id, business_id, email, display_name, reply_to,
+            signature_html, signature_text, is_default
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
+        )
+          .bind(
+            idId,
+            bizId,
+            d.defaultIdentity.email,
+            d.defaultIdentity.displayName,
+            d.defaultIdentity.replyTo ?? null,
+            d.defaultIdentity.signatureHtml,
+            d.defaultIdentity.signatureText,
+          )
+          .run();
+
+        identities.push({
+          id: idId,
+          businessId: bizId,
+          email: d.defaultIdentity.email,
+          displayName: d.defaultIdentity.displayName,
+          replyTo: d.defaultIdentity.replyTo ?? null,
+          signatureHtml: d.defaultIdentity.signatureHtml,
+          signatureText: d.defaultIdentity.signatureText,
+          isDefault: true,
+        });
+      }
+
+      const provider = d.provider
+        ? await saveEncryptedProviderD1(c.env, bizId, d.provider)
+        : null;
+
+      const dto: BusinessDTO = {
+        id: bizId,
+        name: d.name,
+        slug,
+        domain: d.domain,
+        color: d.color,
+        isActive: true,
+        isSystem: false,
+        unreadCount: 0,
+        identities,
+        provider,
+      };
+      return c.json(dto, 201);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Database error';
+      if (msg.includes('UNIQUE')) {
+        return c.json({ error: 'CONFLICT', message: 'Slug, domain, or email already exists' }, 409);
+      }
+      return c.json({ error: 'INTERNAL_ERROR', message: msg }, 500);
+    }
+  });
+
+  app.patch('/api/businesses/:id', async (c) => {
+    const id = c.req.param('id');
+    const parsed = updateBusinessSchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+    const existing = await c.env.DB.prepare(`SELECT * FROM businesses WHERE id = ?`)
+      .bind(id)
+      .first<{ id: string; name: string; domain: string; color: string; is_active: number }>();
+    if (!existing) return c.json({ error: 'NOT_FOUND' }, 404);
+
+    const d = parsed.data;
+    await c.env.DB.prepare(
+      `UPDATE businesses
+       SET name = ?, domain = ?, color = ?, is_active = ?,
+           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       WHERE id = ?`,
+    )
+      .bind(
+        d.name ?? existing.name,
+        d.domain ?? existing.domain,
+        d.color ?? existing.color,
+        d.isActive !== undefined ? (d.isActive ? 1 : 0) : existing.is_active,
+        id,
+      )
+      .run();
+
+    return c.json({ ok: true, id });
+  });
+
+  app.delete('/api/businesses/:id', async (c) => {
+    const id = c.req.param('id');
+    if (c.req.query('confirm') !== 'true') {
+      return c.json({ error: 'CONFIRMATION_REQUIRED' }, 400);
+    }
+    const biz = await c.env.DB.prepare(`SELECT id, is_system FROM businesses WHERE id = ?`)
+      .bind(id)
+      .first<{ id: string; is_system: number }>();
+    if (!biz) return c.json({ error: 'NOT_FOUND' }, 404);
+    if (biz.is_system === 1) return c.json({ error: 'FORBIDDEN' }, 403);
+
+    await c.env.DB.prepare(`DELETE FROM businesses WHERE id = ?`).bind(id).run();
+    return c.json({ ok: true, deletedId: id });
+  });
+
+  // --- Identities ---
+
+  app.post('/api/businesses/:id/identities', async (c) => {
+    const businessId = c.req.param('id');
+    const biz = await c.env.DB.prepare(`SELECT id FROM businesses WHERE id = ?`)
+      .bind(businessId)
+      .first();
+    if (!biz) return c.json({ error: 'NOT_FOUND' }, 404);
+
+    const parsed = createIdentityInputSchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+    const d = parsed.data;
+    const id = `id_${crypto.randomUUID()}`;
+
+    try {
+      if (d.isDefault) {
+        await c.env.DB.prepare(`UPDATE identities SET is_default = 0 WHERE business_id = ?`)
+          .bind(businessId)
+          .run();
+      }
+      await c.env.DB.prepare(
+        `INSERT INTO identities (
+          id, business_id, email, display_name, reply_to,
+          signature_html, signature_text, is_default
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+        .bind(
+          id,
+          businessId,
+          d.email,
+          d.displayName,
+          d.replyTo ?? null,
+          d.signatureHtml,
+          d.signatureText,
+          d.isDefault ? 1 : 0,
+        )
+        .run();
+
+      const dto: IdentityDTO = {
+        id,
+        businessId,
+        email: d.email,
+        displayName: d.displayName,
+        replyTo: d.replyTo ?? null,
+        signatureHtml: d.signatureHtml,
+        signatureText: d.signatureText,
+        isDefault: d.isDefault,
+      };
+      return c.json(dto, 201);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Database error';
+      if (msg.includes('UNIQUE')) {
+        return c.json({ error: 'CONFLICT', message: 'Identity email already exists' }, 409);
+      }
+      return c.json({ error: 'INTERNAL_ERROR', message: msg }, 500);
+    }
+  });
+
+  app.patch('/api/identities/:id', async (c) => {
+    const id = c.req.param('id');
+    const existing = await c.env.DB.prepare(`SELECT * FROM identities WHERE id = ?`)
+      .bind(id)
+      .first<{
+        id: string;
+        business_id: string;
+        display_name: string;
+        reply_to: string | null;
+        signature_html: string;
+        signature_text: string;
+        is_default: number;
+      }>();
+    if (!existing) return c.json({ error: 'NOT_FOUND' }, 404);
+
+    const parsed = updateIdentityInputSchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+    const d = parsed.data;
+
+    if (d.isDefault) {
+      await c.env.DB.prepare(`UPDATE identities SET is_default = 0 WHERE business_id = ?`)
+        .bind(existing.business_id)
+        .run();
+    }
+    await c.env.DB.prepare(
+      `UPDATE identities
+       SET display_name = ?, reply_to = ?, signature_html = ?, signature_text = ?,
+           is_default = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       WHERE id = ?`,
+    )
+      .bind(
+        d.displayName ?? existing.display_name,
+        d.replyTo !== undefined ? d.replyTo : existing.reply_to,
+        d.signatureHtml ?? existing.signature_html,
+        d.signatureText ?? existing.signature_text,
+        d.isDefault !== undefined ? (d.isDefault ? 1 : 0) : existing.is_default,
+        id,
+      )
+      .run();
+
+    return c.json({ ok: true, id });
+  });
+
+  app.delete('/api/identities/:id', async (c) => {
+    const id = c.req.param('id');
+    await c.env.DB.prepare(`DELETE FROM identities WHERE id = ?`).bind(id).run();
+    return c.json({ ok: true, deletedId: id });
+  });
+
+  // --- Outbound Providers ---
+
+  app.put('/api/businesses/:id/provider', async (c) => {
+    const businessId = c.req.param('id');
+    const biz = await c.env.DB.prepare(`SELECT id FROM businesses WHERE id = ?`)
+      .bind(businessId)
+      .first();
+    if (!biz) return c.json({ error: 'NOT_FOUND' }, 404);
+
+    const parsed = upsertProviderSchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+
+    const summary = await saveEncryptedProviderD1(c.env, businessId, parsed.data);
+    return c.json(summary);
+  });
+
+  app.post('/api/businesses/:id/provider/test', async (c) => {
+    const businessId = c.req.param('id');
+    const biz = await c.env.DB.prepare(`SELECT id, name, domain FROM businesses WHERE id = ?`)
+      .bind(businessId)
+      .first<{ id: string; name: string; domain: string }>();
+    if (!biz) return c.json({ error: 'NOT_FOUND' }, 404);
+
+    let body: unknown = {};
+    try {
+      body = await c.req.json();
+    } catch {
+      body = {};
+    }
+    const parsed = testProviderSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+
+    const provRow = await c.env.DB.prepare(
+      `SELECT encrypted_config, iv, auth_tag FROM outbound_providers WHERE business_id = ?`,
+    )
+      .bind(businessId)
+      .first<{ encrypted_config: string; iv: string; auth_tag: string }>();
+
+    if (!provRow) {
+      return c.json({ ok: false, message: 'No outbound provider configured for this business' }, 400);
+    }
+
+    try {
+      const cfg = await decryptJson<DecryptedCloudProviderConfig>(
+        provRow.encrypted_config,
+        provRow.iv,
+        provRow.auth_tag,
+        c.env.APP_MASTER_KEY,
+      );
+
+      const verified = await verifyCloudProvider(cfg, fetchImpl);
+      if (verified.ok) {
+        await c.env.DB.prepare(
+          `UPDATE outbound_providers
+           SET is_verified = 1, last_tested_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+           WHERE business_id = ?`,
+        )
+          .bind(businessId)
+          .run();
+      }
+
+      if (parsed.data.testEmail) {
+        const defId = await c.env.DB.prepare(
+          `SELECT email, display_name, reply_to FROM identities
+           WHERE business_id = ? ORDER BY is_default DESC LIMIT 1`,
+        )
+          .bind(businessId)
+          .first<{ email: string; display_name: string; reply_to: string | null }>();
+
+        const email: CloudOutboundEmail = {
+          messageId: `<${crypto.randomUUID()}@${biz.domain}>`,
+          from: defId
+            ? { name: defId.display_name, address: defId.email }
+            : { name: biz.name, address: `noreply@${biz.domain}` },
+          replyTo: defId?.reply_to ?? undefined,
+          to: [{ address: parsed.data.testEmail }],
+          cc: [],
+          bcc: [],
+          subject: `MultiBiz Cloud Test — ${biz.name}`,
+          html: `<p>Hello! This is an anti-spam deliverability test email from <strong>${biz.name}</strong> (${biz.domain}) running on Cloudflare Free Tier.</p>`,
+          text: `Hello! This is an anti-spam deliverability test email from ${biz.name} (${biz.domain}) running on Cloudflare Free Tier.`,
+          references: [],
+          attachments: [],
+          sentAt: new Date().toISOString(),
+        };
+
+        const sent = await dispatchCloudOutbound(cfg, email, fetchImpl);
+        return c.json({
+          ok: true,
+          message: `${verified.message}. Test email sent to ${parsed.data.testEmail}.`,
+          providerMessageId: sent.providerMessageId,
+        });
+      }
+
+      return c.json(verified);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Provider verification failed';
+      return c.json({ ok: false, error: 'PROVIDER_TEST_FAILED', message: msg }, 400);
+    }
+  });
+
+  // --- DNS Checker (Cloudflare DoH) ---
+
+  app.get('/api/businesses/:id/dns-check', async (c) => {
+    const id = c.req.param('id');
+    const biz = await c.env.DB.prepare(
+      `SELECT b.domain, p.dkim_selector
+       FROM businesses b
+       LEFT JOIN outbound_providers p ON p.business_id = b.id
+       WHERE b.id = ?`,
+    )
+      .bind(id)
+      .first<{ domain: string; dkim_selector: string | null }>();
+
+    if (!biz) return c.json({ error: 'NOT_FOUND' }, 404);
+    const selector = c.req.query('dkimSelector')?.trim() || biz.dkim_selector || 'default';
+    const result = await checkDomainDnsCloud(biz.domain, selector, fetchImpl);
+    return c.json(result);
+  });
+
+  // --- Threads & Messages ---
+
+  app.get('/api/threads', async (c) => {
+    const businessId = c.req.query('businessId')?.trim() || '';
+    const folderParam = c.req.query('folder')?.trim().toLowerCase() || 'inbox';
+    const labelId = c.req.query('labelId')?.trim() || '';
+    const q = c.req.query('q')?.trim() || '';
+    const cursor = c.req.query('cursor')?.trim() || '';
+    const rawLimit = Number(c.req.query('limit') ?? '50');
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(100, Math.floor(rawLimit)))
+      : 50;
+
+    const where: string[] = [];
+    const params: unknown[] = [];
+
+    if (businessId) {
+      where.push('t.business_id = ?');
+      params.push(businessId);
+    }
+
+    const parsedQ = parseSearchQuery(q);
+    const effectiveFolder = parsedQ.folder ?? folderParam;
+
+    if (effectiveFolder === 'starred') {
+      where.push("t.is_starred = 1 AND t.folder NOT IN ('trash', 'spam')");
+    } else if (effectiveFolder === 'all') {
+      where.push("t.folder NOT IN ('trash', 'spam')");
+    } else if (
+      effectiveFolder === 'inbox' ||
+      effectiveFolder === 'sent' ||
+      effectiveFolder === 'archive' ||
+      effectiveFolder === 'spam' ||
+      effectiveFolder === 'trash'
+    ) {
+      if (effectiveFolder === 'sent') {
+        where.push(
+          `(t.folder = 'sent' OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.direction = 'outbound')) AND t.folder NOT IN ('trash', 'spam')`,
+        );
+      } else {
+        where.push('t.folder = ?');
+        params.push(effectiveFolder);
+      }
+    }
+
+    if (labelId) {
+      where.push(
+        `EXISTS (SELECT 1 FROM thread_labels tl WHERE tl.thread_id = t.id AND tl.label_id = ?)`,
+      );
+      params.push(labelId);
+    }
+
+    if (parsedQ.hasAttachment) where.push('t.has_attachments = 1');
+    if (parsedQ.isUnread === true) where.push('t.unread_count > 0');
+    else if (parsedQ.isUnread === false) where.push('t.unread_count = 0');
+    if (parsedQ.isStarred === true) where.push('t.is_starred = 1');
+
+    for (const bizFilter of parsedQ.biz) {
+      where.push('(LOWER(b.slug) LIKE ? OR LOWER(b.domain) LIKE ? OR LOWER(b.name) LIKE ?)');
+      const pat = `%${bizFilter}%`;
+      params.push(pat, pat, pat);
+    }
+    for (const fromFilter of parsedQ.from) {
+      where.push(
+        `EXISTS (SELECT 1 FROM messages mf WHERE mf.thread_id = t.id AND (LOWER(mf.from_address) LIKE ? OR LOWER(mf.from_name) LIKE ?))`,
+      );
+      const pat = `%${fromFilter}%`;
+      params.push(pat, pat);
+    }
+    for (const toFilter of parsedQ.to) {
+      where.push(
+        `EXISTS (SELECT 1 FROM messages mt WHERE mt.thread_id = t.id AND LOWER(mt.to_json) LIKE ?)`,
+      );
+      params.push(`%${toFilter}%`);
+    }
+
+    if (parsedQ.freeText) {
+      const ftsMatch = escapeFtsTerm(parsedQ.freeText);
+      if (ftsMatch) {
+        where.push(
+          `(t.id IN (SELECT thread_id FROM messages_fts WHERE messages_fts MATCH ?)
+            OR EXISTS (SELECT 1 FROM attachments a JOIN messages ma ON ma.id = a.message_id WHERE ma.thread_id = t.id AND LOWER(a.filename) LIKE ?))`,
+        );
+        params.push(ftsMatch, `%${parsedQ.freeText.toLowerCase()}%`);
+      }
+    }
+
+    const whereCount = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const countRow = await c.env.DB.prepare(
+      `SELECT COUNT(*) AS total FROM threads t JOIN businesses b ON b.id = t.business_id ${whereCount}`,
+    )
+      .bind(...params)
+      .first<{ total: number }>();
+
+    const cursorWhere = [...where];
+    const cursorParams = [...params];
+    if (cursor) {
+      cursorWhere.push('t.last_message_at < ?');
+      cursorParams.push(cursor);
+    }
+    const whereList = cursorWhere.length > 0 ? `WHERE ${cursorWhere.join(' AND ')}` : '';
+
+    const rowsRes = await c.env.DB.prepare(
+      `SELECT t.*, b.name AS business_name, b.color AS business_color
+       FROM threads t
+       JOIN businesses b ON b.id = t.business_id
+       ${whereList}
+       ORDER BY t.last_message_at DESC
+       LIMIT ?`,
+    )
+      .bind(...cursorParams, limit + 1)
+      .all<{
+        id: string;
+        business_id: string;
+        business_name: string;
+        business_color: string;
+        subject: string;
+        snippet: string;
+        participants_json: string;
+        folder: MailFolder;
+        is_starred: number;
+        has_attachments: number;
+        message_count: number;
+        unread_count: number;
+        last_message_at: string;
+      }>();
+
+    const rows = rowsRes.results ?? [];
+    const hasMore = rows.length > limit;
+    const sliced = hasMore ? rows.slice(0, limit) : rows;
+    const nextCursor = hasMore ? (sliced[sliced.length - 1]?.last_message_at ?? null) : null;
+
+    const labelsByThread = new Map<string, LabelDTO[]>();
+    if (sliced.length > 0) {
+      const ids = sliced.map((r) => r.id);
+      const ph = ids.map(() => '?').join(',');
+      const lblRes = await c.env.DB.prepare(
+        `SELECT tl.thread_id, l.id, l.business_id, l.name, l.color
+         FROM thread_labels tl
+         JOIN labels l ON l.id = tl.label_id
+         WHERE tl.thread_id IN (${ph})`,
+      )
+        .bind(...ids)
+        .all<{
+          thread_id: string;
+          id: string;
+          business_id: string | null;
+          name: string;
+          color: string;
+        }>();
+
+      for (const lr of lblRes.results ?? []) {
+        const list = labelsByThread.get(lr.thread_id) ?? [];
+        list.push({ id: lr.id, businessId: lr.business_id, name: lr.name, color: lr.color });
+        labelsByThread.set(lr.thread_id, list);
+      }
+    }
+
+    const items: ThreadSummaryDTO[] = sliced.map((r) => ({
+      id: r.id,
+      businessId: r.business_id,
+      businessName: r.business_name,
+      businessColor: r.business_color,
+      subject: r.subject,
+      snippet: r.snippet,
+      participants: safeJson<EmailAddress[]>(r.participants_json, []),
+      folder: r.folder,
+      isStarred: r.is_starred === 1,
+      hasAttachments: r.has_attachments === 1,
+      messageCount: r.message_count,
+      unreadCount: r.unread_count,
+      labels: labelsByThread.get(r.id) ?? [],
+      lastMessageAt: r.last_message_at,
+    }));
+
+    const resp: ThreadListResponse = {
+      items,
+      nextCursor,
+      totalCount: countRow?.total ?? 0,
+    };
+    return c.json(resp);
+  });
+
+  app.get('/api/threads/:id', async (c) => {
+    const id = c.req.param('id');
+    const threadRow = await c.env.DB.prepare(
+      `SELECT t.*, b.name AS business_name, b.color AS business_color
+       FROM threads t
+       JOIN businesses b ON b.id = t.business_id
+       WHERE t.id = ?`,
+    )
+      .bind(id)
+      .first<{
+        id: string;
+        business_id: string;
+        business_name: string;
+        business_color: string;
+        subject: string;
+        snippet: string;
+        participants_json: string;
+        folder: MailFolder;
+        is_starred: number;
+        has_attachments: number;
+        message_count: number;
+        unread_count: number;
+        last_message_at: string;
+      }>();
+
+    if (!threadRow) return c.json({ error: 'NOT_FOUND' }, 404);
+
+    const [lblRes, msgRes, attRes] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT l.id, l.business_id, l.name, l.color
+         FROM thread_labels tl JOIN labels l ON l.id = tl.label_id
+         WHERE tl.thread_id = ?`,
+      )
+        .bind(id)
+        .all<{ id: string; business_id: string | null; name: string; color: string }>(),
+      c.env.DB.prepare(`SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at ASC`)
+        .bind(id)
+        .all<{
+          id: string;
+          thread_id: string;
+          business_id: string;
+          identity_id: string | null;
+          direction: 'inbound' | 'outbound';
+          rfc_message_id: string | null;
+          from_name: string;
+          from_address: string;
+          to_json: string;
+          cc_json: string;
+          bcc_json: string;
+          subject: string;
+          body_text: string;
+          body_html: string;
+          has_attachments: number;
+          is_read: number;
+          is_starred: number;
+          auth_results_json: string;
+          sent_at: string;
+        }>(),
+      c.env.DB.prepare(
+        `SELECT a.id, a.message_id, a.filename, a.mime_type, a.size_bytes, a.content_id, a.is_inline
+         FROM attachments a
+         JOIN messages m ON m.id = a.message_id
+         WHERE m.thread_id = ?`,
+      )
+        .bind(id)
+        .all<{
+          id: string;
+          message_id: string;
+          filename: string;
+          mime_type: string;
+          size_bytes: number;
+          content_id: string | null;
+          is_inline: number;
+        }>(),
+    ]);
+
+    const attsByMsg = new Map<string, AttachmentDTO[]>();
+    for (const a of attRes.results ?? []) {
+      const list = attsByMsg.get(a.message_id) ?? [];
+      list.push({
+        id: a.id,
+        filename: a.filename,
+        mimeType: a.mime_type,
+        sizeBytes: a.size_bytes,
+        contentId: a.content_id,
+        isInline: a.is_inline === 1,
+        downloadUrl: `/api/attachments/${a.id}/download`,
+      });
+      attsByMsg.set(a.message_id, list);
+    }
+
+    const messages: MessageDTO[] = (msgRes.results ?? []).map((m) => ({
+      id: m.id,
+      threadId: m.thread_id,
+      businessId: m.business_id,
+      identityId: m.identity_id,
+      direction: m.direction,
+      rfcMessageId: m.rfc_message_id,
+      from: { name: m.from_name || undefined, address: m.from_address },
+      to: safeJson<EmailAddress[]>(m.to_json, []),
+      cc: safeJson<EmailAddress[]>(m.cc_json, []),
+      bcc: safeJson<EmailAddress[]>(m.bcc_json, []),
+      subject: m.subject,
+      bodyText: m.body_text,
+      bodyHtml: m.body_html,
+      hasAttachments: m.has_attachments === 1,
+      isRead: m.is_read === 1,
+      isStarred: m.is_starred === 1,
+      authResults: safeJson<AuthResults>(m.auth_results_json, {
+        spf: 'unknown',
+        dkim: 'unknown',
+        dmarc: 'unknown',
+      }),
+      attachments: attsByMsg.get(m.id) ?? [],
+      sentAt: m.sent_at,
+    }));
+
+    const detail: ThreadDetailDTO = {
+      id: threadRow.id,
+      businessId: threadRow.business_id,
+      businessName: threadRow.business_name,
+      businessColor: threadRow.business_color,
+      subject: threadRow.subject,
+      snippet: threadRow.snippet,
+      participants: safeJson<EmailAddress[]>(threadRow.participants_json, []),
+      folder: threadRow.folder,
+      isStarred: threadRow.is_starred === 1,
+      hasAttachments: threadRow.has_attachments === 1,
+      messageCount: threadRow.message_count,
+      unreadCount: threadRow.unread_count,
+      labels: (lblRes.results ?? []).map((l) => ({
+        id: l.id,
+        businessId: l.business_id,
+        name: l.name,
+        color: l.color,
+      })),
+      lastMessageAt: threadRow.last_message_at,
+      messages,
+    };
+
+    return c.json(detail);
+  });
+
+  app.patch('/api/threads/bulk', async (c) => {
+    const parsed = bulkThreadRequestSchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+
+    const { threadIds, action, labelId } = parsed.data;
+    const ph = threadIds.map(() => '?').join(',');
+
+    switch (action) {
+      case 'read':
+        await c.env.DB.prepare(`UPDATE messages SET is_read = 1 WHERE thread_id IN (${ph})`)
+          .bind(...threadIds)
+          .run();
+        for (const tid of threadIds) await recalculateThreadStatsD1(c.env.DB, tid);
+        break;
+      case 'unread':
+        for (const tid of threadIds) {
+          await c.env.DB.prepare(
+            `UPDATE messages SET is_read = 0
+             WHERE id = (SELECT id FROM messages WHERE thread_id = ? ORDER BY sent_at DESC LIMIT 1)`,
+          )
+            .bind(tid)
+            .run();
+          await recalculateThreadStatsD1(c.env.DB, tid);
+        }
+        break;
+      case 'star':
+        await c.env.DB.prepare(
+          `UPDATE threads SET is_starred = 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+           WHERE id IN (${ph})`,
+        )
+          .bind(...threadIds)
+          .run();
+        break;
+      case 'unstar':
+        await c.env.DB.batch([
+          c.env.DB.prepare(
+            `UPDATE threads SET is_starred = 0, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id IN (${ph})`,
+          ).bind(...threadIds),
+          c.env.DB.prepare(`UPDATE messages SET is_starred = 0 WHERE thread_id IN (${ph})`).bind(
+            ...threadIds,
+          ),
+        ]);
+        break;
+      case 'archive':
+      case 'inbox':
+      case 'trash':
+      case 'spam':
+        await c.env.DB.prepare(
+          `UPDATE threads SET folder = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+           WHERE id IN (${ph})`,
+        )
+          .bind(action, ...threadIds)
+          .run();
+        break;
+      case 'delete_forever': {
+        // Clean up stored blobs before deleting threads
+        const msgBlobs = await c.env.DB.prepare(
+          `SELECT raw_blob_key, storage_mode FROM messages WHERE thread_id IN (${ph}) AND raw_blob_key IS NOT NULL`,
+        )
+          .bind(...threadIds)
+          .all<{ raw_blob_key: string; storage_mode: StorageMode }>();
+
+        const attBlobs = await c.env.DB.prepare(
+          `SELECT a.blob_key, a.storage_mode
+           FROM attachments a JOIN messages m ON m.id = a.message_id
+           WHERE m.thread_id IN (${ph})`,
+        )
+          .bind(...threadIds)
+          .all<{ blob_key: string; storage_mode: StorageMode }>();
+
+        for (const b of msgBlobs.results ?? []) {
+          await deleteBlob(c.env, b.raw_blob_key, b.storage_mode);
+        }
+        for (const a of attBlobs.results ?? []) {
+          await deleteBlob(c.env, a.blob_key, a.storage_mode);
+        }
+        await c.env.DB.prepare(`DELETE FROM threads WHERE id IN (${ph})`)
+          .bind(...threadIds)
+          .run();
+        break;
+      }
+      case 'add_label':
+        if (labelId) {
+          await c.env.DB.batch(
+            threadIds.map((tid) =>
+              c.env.DB.prepare(
+                `INSERT OR IGNORE INTO thread_labels (thread_id, label_id) VALUES (?, ?)`,
+              ).bind(tid, labelId),
+            ),
+          );
+        }
+        break;
+      case 'remove_label':
+        if (labelId) {
+          await c.env.DB.prepare(
+            `DELETE FROM thread_labels WHERE label_id = ? AND thread_id IN (${ph})`,
+          )
+            .bind(labelId, ...threadIds)
+            .run();
+        }
+        break;
+    }
+
+    return c.json({ ok: true, action, affectedCount: threadIds.length });
+  });
+
+  app.get('/api/messages/:id/original', async (c) => {
+    const id = c.req.param('id');
+    const row = await c.env.DB.prepare(
+      `SELECT id, raw_blob_key, storage_mode, auth_results_json, headers_json FROM messages WHERE id = ?`,
+    )
+      .bind(id)
+      .first<{
+        id: string;
+        raw_blob_key: string | null;
+        storage_mode: StorageMode;
+        auth_results_json: string;
+        headers_json: string;
+      }>();
+
+    if (!row) return c.json({ error: 'NOT_FOUND' }, 404);
+
+    let rawEml = '';
+    if (row.raw_blob_key) {
+      const bytes = await getBlob(c.env, row.raw_blob_key, row.storage_mode);
+      if (bytes) rawEml = new TextDecoder().decode(bytes);
+    }
+
+    const dto: OriginalMessageDTO = {
+      messageId: row.id,
+      rawEml,
+      authResults: safeJson<AuthResults>(row.auth_results_json, {
+        spf: 'unknown',
+        dkim: 'unknown',
+        dmarc: 'unknown',
+      }),
+      headers: safeJson<Record<string, string | string[]>>(row.headers_json, {}),
+    };
+    return c.json(dto);
+  });
+
+  app.get('/api/attachments/:id/download', async (c) => {
+    const id = c.req.param('id');
+    const row = await c.env.DB.prepare(
+      `SELECT id, filename, mime_type, blob_key, storage_mode, is_inline FROM attachments WHERE id = ?`,
+    )
+      .bind(id)
+      .first<{
+        id: string;
+        filename: string;
+        mime_type: string;
+        blob_key: string;
+        storage_mode: StorageMode;
+        is_inline: number;
+      }>();
+
+    if (!row) return c.json({ error: 'NOT_FOUND' }, 404);
+    const bytes = await getBlob(c.env, row.blob_key, row.storage_mode);
+    if (!bytes) return c.json({ error: 'NOT_FOUND' }, 404);
+
+    const safeName = sanitizeFilename(row.filename);
+    const normalizedMime = (row.mime_type || '').split(';')[0]?.trim().toLowerCase() ?? '';
+    const isSafeInlineImage = row.is_inline === 1 && SAFE_INLINE_IMAGE_TYPES.has(normalizedMime);
+    const disposition = isSafeInlineImage
+      ? `inline; filename="${safeName}"`
+      : `attachment; filename="${safeName}"`;
+    const responseContentType = isSafeInlineImage ? normalizedMime : 'application/octet-stream';
+
+    return new Response(toArrayBuffer(bytes), {
+      status: 200,
+      headers: {
+        'content-type': responseContentType,
+        'content-disposition': disposition,
+        'content-security-policy': "default-src 'none'; sandbox",
+        'x-content-type-options': 'nosniff',
+        'cache-control': 'private, max-age=3600',
+      },
+    });
+  });
+
+  // --- Drafts & Sending ---
+
+  app.get('/api/drafts', async (c) => {
+    const businessId = c.req.query('businessId')?.trim();
+    const res = businessId
+      ? await c.env.DB.prepare(`SELECT * FROM drafts WHERE business_id = ? ORDER BY updated_at DESC`)
+          .bind(businessId)
+          .all<{
+            id: string;
+            business_id: string;
+            identity_id: string;
+            thread_id: string | null;
+            reply_to_message_id: string | null;
+            mode: 'new' | 'reply' | 'reply_all' | 'forward';
+            to_json: string;
+            cc_json: string;
+            bcc_json: string;
+            subject: string;
+            body_html: string;
+            body_text: string;
+            updated_at: string;
+          }>()
+      : await c.env.DB.prepare(`SELECT * FROM drafts ORDER BY updated_at DESC`).all<{
+          id: string;
+          business_id: string;
+          identity_id: string;
+          thread_id: string | null;
+          reply_to_message_id: string | null;
+          mode: 'new' | 'reply' | 'reply_all' | 'forward';
+          to_json: string;
+          cc_json: string;
+          bcc_json: string;
+          subject: string;
+          body_html: string;
+          body_text: string;
+          updated_at: string;
+        }>();
+
+    const items: DraftDTO[] = [];
+    for (const d of res.results ?? []) {
+      const attRes = await c.env.DB.prepare(
+        `SELECT id, filename, mime_type, size_bytes, content_id, is_inline FROM attachments WHERE draft_id = ?`,
+      )
+        .bind(d.id)
+        .all<{
+          id: string;
+          filename: string;
+          mime_type: string;
+          size_bytes: number;
+          content_id: string | null;
+          is_inline: number;
+        }>();
+
+      items.push({
+        id: d.id,
+        businessId: d.business_id,
+        identityId: d.identity_id,
+        threadId: d.thread_id,
+        replyToMessageId: d.reply_to_message_id,
+        mode: d.mode,
+        to: safeJson<EmailAddress[]>(d.to_json, []),
+        cc: safeJson<EmailAddress[]>(d.cc_json, []),
+        bcc: safeJson<EmailAddress[]>(d.bcc_json, []),
+        subject: d.subject,
+        bodyHtml: d.body_html,
+        bodyText: d.body_text,
+        attachments: (attRes.results ?? []).map((a) => ({
+          id: a.id,
+          filename: a.filename,
+          mimeType: a.mime_type,
+          sizeBytes: a.size_bytes,
+          contentId: a.content_id,
+          isInline: a.is_inline === 1,
+          downloadUrl: `/api/attachments/${a.id}/download`,
+        })),
+        updatedAt: d.updated_at,
+      });
+    }
+
+    return c.json({ items });
+  });
+
+  app.post('/api/drafts', async (c) => {
+    const parsed = upsertDraftSchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+    const d = parsed.data;
+    const id = `drf_${crypto.randomUUID()}`;
+    const now = new Date().toISOString();
+
+    await c.env.DB.prepare(
+      `INSERT INTO drafts (
+        id, business_id, identity_id, thread_id, reply_to_message_id,
+        mode, to_json, cc_json, bcc_json, subject, body_html, body_text, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        id,
+        d.businessId,
+        d.identityId,
+        d.threadId ?? null,
+        d.replyToMessageId ?? null,
+        d.mode,
+        JSON.stringify(d.to),
+        JSON.stringify(d.cc),
+        JSON.stringify(d.bcc),
+        d.subject,
+        d.bodyHtml,
+        d.bodyText,
+        now,
+      )
+      .run();
+
+    const dto: DraftDTO = {
+      id,
+      businessId: d.businessId,
+      identityId: d.identityId,
+      threadId: d.threadId ?? null,
+      replyToMessageId: d.replyToMessageId ?? null,
+      mode: d.mode,
+      to: d.to,
+      cc: d.cc,
+      bcc: d.bcc,
+      subject: d.subject,
+      bodyHtml: d.bodyHtml,
+      bodyText: d.bodyText,
+      attachments: [],
+      updatedAt: now,
+    };
+    return c.json(dto, 201);
+  });
+
+  app.patch('/api/drafts/:id', async (c) => {
+    const id = c.req.param('id');
+    const existing = await c.env.DB.prepare(`SELECT id FROM drafts WHERE id = ?`)
+      .bind(id)
+      .first();
+    if (!existing) return c.json({ error: 'NOT_FOUND' }, 404);
+
+    const parsed = upsertDraftSchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+    const d = parsed.data;
+    const now = new Date().toISOString();
+
+    await c.env.DB.prepare(
+      `UPDATE drafts
+       SET business_id = ?, identity_id = ?, thread_id = ?, reply_to_message_id = ?,
+           mode = ?, to_json = ?, cc_json = ?, bcc_json = ?,
+           subject = ?, body_html = ?, body_text = ?, updated_at = ?
+       WHERE id = ?`,
+    )
+      .bind(
+        d.businessId,
+        d.identityId,
+        d.threadId ?? null,
+        d.replyToMessageId ?? null,
+        d.mode,
+        JSON.stringify(d.to),
+        JSON.stringify(d.cc),
+        JSON.stringify(d.bcc),
+        d.subject,
+        d.bodyHtml,
+        d.bodyText,
+        now,
+        id,
+      )
+      .run();
+
+    return c.json({ ok: true, id, updatedAt: now });
+  });
+
+  app.post('/api/drafts/:id/attachments', async (c) => {
+    const draftId = c.req.param('id');
+    const existing = await c.env.DB.prepare(`SELECT id FROM drafts WHERE id = ?`)
+      .bind(draftId)
+      .first();
+    if (!existing) return c.json({ error: 'NOT_FOUND' }, 404);
+
+    const formData = await c.req.formData();
+    const fileEntry = formData.get('file');
+    if (!(fileEntry instanceof File)) {
+      return c.json({ error: 'MISSING_FILE' }, 400);
+    }
+
+    const maxMb = Number(c.env.MAX_OUTBOUND_ATTACHMENT_MB ?? '10');
+    const maxBytes = maxMb * 1024 * 1024;
+    const current = await c.env.DB.prepare(
+      `SELECT COALESCE(SUM(size_bytes), 0) AS total FROM attachments WHERE draft_id = ?`,
+    )
+      .bind(draftId)
+      .first<{ total: number }>();
+
+    if ((current?.total ?? 0) + fileEntry.size > maxBytes) {
+      return c.json({ error: 'PAYLOAD_TOO_LARGE', message: `Max attachment size is ${maxMb} MB` }, 413);
+    }
+
+    const attId = `att_${crypto.randomUUID()}`;
+    const safeName = sanitizeFilename(fileEntry.name);
+    const bytes = new Uint8Array(await fileEntry.arrayBuffer());
+    const blobKey = `att/${draftId}/${attId}_${safeName}`;
+
+    try {
+      const storageMode = await putBlob(
+        c.env,
+        blobKey,
+        bytes,
+        fileEntry.type || 'application/octet-stream',
+      );
+
+      await c.env.DB.prepare(
+        `INSERT INTO attachments (
+          id, message_id, draft_id, filename, mime_type, size_bytes,
+          content_id, is_inline, blob_key, storage_mode
+        ) VALUES (?, NULL, ?, ?, ?, ?, NULL, 0, ?, ?)`,
+      )
+        .bind(
+          attId,
+          draftId,
+          safeName,
+          fileEntry.type || 'application/octet-stream',
+          bytes.byteLength,
+          blobKey,
+          storageMode,
+        )
+        .run();
+
+      const dto: AttachmentDTO = {
+        id: attId,
+        filename: safeName,
+        mimeType: fileEntry.type || 'application/octet-stream',
+        sizeBytes: bytes.byteLength,
+        contentId: null,
+        isInline: false,
+        downloadUrl: `/api/attachments/${attId}/download`,
+      };
+      return c.json(dto, 201);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Upload failed';
+      return c.json({ error: 'UPLOAD_FAILED', message: msg }, 413);
+    }
+  });
+
+  app.delete('/api/drafts/:id', async (c) => {
+    const id = c.req.param('id');
+    const atts = await c.env.DB.prepare(
+      `SELECT blob_key, storage_mode FROM attachments WHERE draft_id = ?`,
+    )
+      .bind(id)
+      .all<{ blob_key: string; storage_mode: StorageMode }>();
+
+    for (const a of atts.results ?? []) {
+      await deleteBlob(c.env, a.blob_key, a.storage_mode);
+    }
+    await c.env.DB.prepare(`DELETE FROM drafts WHERE id = ?`).bind(id).run();
+    return c.json({ ok: true, deletedId: id });
+  });
+
+  app.post('/api/send', async (c) => {
+    const parsed = sendEmailRequestSchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+    const req = parsed.data;
+
+    const biz = await c.env.DB.prepare(`SELECT id, slug, domain FROM businesses WHERE id = ?`)
+      .bind(req.businessId)
+      .first<{ id: string; slug: string; domain: string }>();
+    if (!biz) return c.json({ error: 'NOT_FOUND', message: 'Business not found' }, 404);
+
+    const identity = await c.env.DB.prepare(
+      `SELECT id, email, display_name, reply_to FROM identities WHERE id = ? AND business_id = ?`,
+    )
+      .bind(req.identityId, req.businessId)
+      .first<{ id: string; email: string; display_name: string; reply_to: string | null }>();
+    if (!identity) {
+      return c.json({ error: 'BAD_REQUEST', message: 'Identity does not belong to business' }, 400);
+    }
+
+    const provRow = await c.env.DB.prepare(
+      `SELECT encrypted_config, iv, auth_tag FROM outbound_providers WHERE business_id = ?`,
+    )
+      .bind(req.businessId)
+      .first<{ encrypted_config: string; iv: string; auth_tag: string }>();
+    if (!provRow) {
+      return c.json(
+        { error: 'PROVIDER_REQUIRED', message: 'Configure an outbound HTTP API relay in Settings first.' },
+        400,
+      );
+    }
+
+    // Resolve threading headers
+    let inReplyTo: string | undefined;
+    let references: string[] = [];
+    if (req.replyToMessageId) {
+      const parent = await c.env.DB.prepare(
+        `SELECT rfc_message_id, references_json FROM messages WHERE id = ?`,
+      )
+        .bind(req.replyToMessageId)
+        .first<{ rfc_message_id: string | null; references_json: string }>();
+      if (parent) {
+        inReplyTo = parent.rfc_message_id ?? undefined;
+        references = safeJson<string[]>(parent.references_json, []);
+        if (parent.rfc_message_id && !references.includes(parent.rfc_message_id)) {
+          references.push(parent.rfc_message_id);
+        }
+      }
+    }
+
+    // Load attachments
+    const attachments: CloudOutboundAttachment[] = [];
+    const attIds = req.attachmentIds ?? [];
+    if (attIds.length > 0) {
+      const ph = attIds.map(() => '?').join(',');
+      const attRows = await c.env.DB.prepare(
+        `SELECT id, filename, mime_type, blob_key, storage_mode FROM attachments WHERE id IN (${ph})`,
+      )
+        .bind(...attIds)
+        .all<{
+          id: string;
+          filename: string;
+          mime_type: string;
+          blob_key: string;
+          storage_mode: StorageMode;
+        }>();
+
+      for (const a of attRows.results ?? []) {
+        const bytes = await getBlob(c.env, a.blob_key, a.storage_mode);
+        if (bytes) {
+          attachments.push({ filename: a.filename, mimeType: a.mime_type, bytes });
+        }
+      }
+    }
+
+    const sentAt = new Date().toISOString();
+    const html =
+      req.bodyHtml.trim() ||
+      `<div>${req.bodyText
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/\n/g, '<br/>')}</div>`;
+    const text = req.bodyText.trim() || htmlToPlainText(html) || ' ';
+    const subject = normalizeReplySubject(req.subject, Boolean(inReplyTo));
+    const rfcMessageId = `<${crypto.randomUUID()}@${biz.domain.toLowerCase()}>`;
+
+    const outboundEmail: CloudOutboundEmail = {
+      messageId: rfcMessageId,
+      from: { name: identity.display_name, address: identity.email },
+      replyTo: identity.reply_to ?? undefined,
+      to: req.to,
+      cc: req.cc ?? [],
+      bcc: req.bcc ?? [],
+      subject,
+      html,
+      text,
+      inReplyTo,
+      references,
+      attachments,
+      sentAt,
+    };
+
+    try {
+      const cfg = await decryptJson<DecryptedCloudProviderConfig>(
+        provRow.encrypted_config,
+        provRow.iv,
+        provRow.auth_tag,
+        c.env.APP_MASTER_KEY,
+      );
+      const sent = await dispatchCloudOutbound(cfg, outboundEmail, fetchImpl);
+
+      const snippet = text.replace(/\s+/g, ' ').trim().slice(0, 180);
+      let threadId = req.threadId ?? null;
+      if (threadId) {
+        const exists = await c.env.DB.prepare(
+          `SELECT id FROM threads WHERE id = ? AND business_id = ?`,
+        )
+          .bind(threadId, req.businessId)
+          .first();
+        if (!exists) threadId = null;
+      }
+      if (!threadId) {
+        const resolved = await resolveOrCreateThreadD1(c.env.DB, {
+          businessId: req.businessId,
+          subject,
+          inReplyTo: inReplyTo ?? null,
+          references,
+          participantAddresses: [
+            identity.email,
+            ...req.to.map((r) => r.address),
+            ...(req.cc ?? []).map((r) => r.address),
+          ],
+          direction: 'outbound',
+          sentAt,
+          snippet,
+        });
+        threadId = resolved.threadId;
+      }
+
+      const messageId = `msg_${crypto.randomUUID()}`;
+      await c.env.DB.prepare(
+        `INSERT INTO messages (
+          id, thread_id, business_id, identity_id, direction,
+          rfc_message_id, in_reply_to, references_json,
+          from_name, from_address, to_json, cc_json, bcc_json, reply_to_json,
+          subject, snippet, body_text, body_html,
+          has_attachments, is_read, is_starred,
+          auth_results_json, headers_json, raw_blob_key, storage_mode, sent_at
+        ) VALUES (
+          ?, ?, ?, ?, 'outbound',
+          ?, ?, ?,
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, 1, 0,
+          '{}', '{}', NULL, ?, ?
+        )`,
+      )
+        .bind(
+          messageId,
+          threadId,
+          req.businessId,
+          identity.id,
+          rfcMessageId,
+          inReplyTo ?? null,
+          JSON.stringify(references),
+          identity.display_name,
+          identity.email,
+          JSON.stringify(req.to),
+          JSON.stringify(req.cc ?? []),
+          JSON.stringify(req.bcc ?? []),
+          identity.reply_to ? JSON.stringify([{ address: identity.reply_to }]) : '[]',
+          subject,
+          snippet,
+          text,
+          html,
+          attIds.length > 0 ? 1 : 0,
+          resolveStorageMode(c.env),
+          sentAt,
+        )
+        .run();
+
+      if (attIds.length > 0) {
+        await c.env.DB.batch(
+          attIds.map((aid) =>
+            c.env.DB.prepare(
+              `UPDATE attachments SET message_id = ?, draft_id = NULL WHERE id = ?`,
+            ).bind(messageId, aid),
+          ),
+        );
+      }
+
+      if (req.draftId) {
+        await c.env.DB.prepare(`DELETE FROM drafts WHERE id = ?`).bind(req.draftId).run();
+      }
+
+      const recipients = [...req.to, ...(req.cc ?? []), ...(req.bcc ?? [])];
+      if (recipients.length > 0) {
+        await c.env.DB.batch(
+          recipients.map((r) =>
+            c.env.DB.prepare(
+              `INSERT INTO contacts (id, business_id, email, name, interaction_count, last_interacted_at)
+               VALUES (?, ?, ?, ?, 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+               ON CONFLICT(business_id, email) DO UPDATE SET
+                 name = CASE WHEN excluded.name != '' THEN excluded.name ELSE contacts.name END,
+                 interaction_count = contacts.interaction_count + 1,
+                 last_interacted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`,
+            ).bind(`cnt_${crypto.randomUUID()}`, req.businessId, r.address.toLowerCase(), r.name ?? ''),
+          ),
+        );
+      }
+
+      await recalculateThreadStatsD1(c.env.DB, threadId);
+
+      const response: SendEmailResponse = {
+        queueId: sent.providerMessageId,
+        status: 'sending',
+        sendAt: sentAt,
+        undoWindowMs: 0,
+      };
+      return c.json(response, 202);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Outbound send failed';
+      return c.json({ error: 'SEND_FAILED', message: msg }, 502);
+    }
+  });
+
+  // --- Labels & Contacts ---
+
+  app.get('/api/labels', async (c) => {
+    const businessId = c.req.query('businessId')?.trim();
+    const res = businessId
+      ? await c.env.DB.prepare(
+          `SELECT id, business_id, name, color FROM labels WHERE business_id IS NULL OR business_id = ? ORDER BY name ASC`,
+        )
+          .bind(businessId)
+          .all<{ id: string; business_id: string | null; name: string; color: string }>()
+      : await c.env.DB.prepare(
+          `SELECT id, business_id, name, color FROM labels ORDER BY name ASC`,
+        ).all<{ id: string; business_id: string | null; name: string; color: string }>();
+
+    const items: LabelDTO[] = (res.results ?? []).map((r) => ({
+      id: r.id,
+      businessId: r.business_id,
+      name: r.name,
+      color: r.color,
+    }));
+    return c.json({ items });
+  });
+
+  app.post('/api/labels', async (c) => {
+    const parsed = createLabelSchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+    const id = `lbl_${crypto.randomUUID()}`;
+    await c.env.DB.prepare(`INSERT INTO labels (id, business_id, name, color) VALUES (?, ?, ?, ?)`)
+      .bind(id, parsed.data.businessId ?? null, parsed.data.name, parsed.data.color)
+      .run();
+
+    const dto: LabelDTO = {
+      id,
+      businessId: parsed.data.businessId ?? null,
+      name: parsed.data.name,
+      color: parsed.data.color,
+    };
+    return c.json(dto, 201);
+  });
+
+  app.patch('/api/labels/:id', async (c) => {
+    const id = c.req.param('id');
+    const existing = await c.env.DB.prepare(`SELECT id, name, color FROM labels WHERE id = ?`)
+      .bind(id)
+      .first<{ id: string; name: string; color: string }>();
+    if (!existing) return c.json({ error: 'NOT_FOUND' }, 404);
+
+    const parsed = updateLabelSchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+
+    await c.env.DB.prepare(`UPDATE labels SET name = ?, color = ? WHERE id = ?`)
+      .bind(parsed.data.name ?? existing.name, parsed.data.color ?? existing.color, id)
+      .run();
+    return c.json({ ok: true, id });
+  });
+
+  app.delete('/api/labels/:id', async (c) => {
+    const id = c.req.param('id');
+    await c.env.DB.prepare(`DELETE FROM labels WHERE id = ?`).bind(id).run();
+    return c.json({ ok: true, deletedId: id });
+  });
+
+  app.get('/api/contacts', async (c) => {
+    const q = c.req.query('q')?.trim().toLowerCase() || '';
+    const businessId = c.req.query('businessId')?.trim() || '';
+    const where: string[] = [];
+    const params: unknown[] = [];
+
+    if (businessId) {
+      where.push('(business_id = ? OR business_id IS NULL)');
+      params.push(businessId);
+    }
+    if (q) {
+      where.push('(LOWER(email) LIKE ? OR LOWER(name) LIKE ?)');
+      params.push(`%${q}%`, `%${q}%`);
+    }
+    const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const res = await c.env.DB.prepare(
+      `SELECT id, business_id, email, name, interaction_count, last_interacted_at
+       FROM contacts ${whereClause}
+       ORDER BY interaction_count DESC, last_interacted_at DESC
+       LIMIT 50`,
+    )
+      .bind(...params)
+      .all<{
+        id: string;
+        business_id: string | null;
+        email: string;
+        name: string;
+        interaction_count: number;
+        last_interacted_at: string;
+      }>();
+
+    // Deduplicate by email (case-insensitive), preferring entries with a non-empty name & higher interactions
+    const byEmail = new Map<string, ContactDTO>();
+    for (const r of res.results ?? []) {
+      const key = r.email.trim().toLowerCase();
+      const prev = byEmail.get(key);
+      if (!prev) {
+        byEmail.set(key, {
+          id: r.id,
+          businessId: r.business_id,
+          email: key,
+          name: r.name,
+          interactionCount: r.interaction_count,
+          lastInteractedAt: r.last_interacted_at,
+        });
+      } else {
+        prev.interactionCount += r.interaction_count;
+        if (!prev.name && r.name) prev.name = r.name;
+        if (r.last_interacted_at > prev.lastInteractedAt) {
+          prev.lastInteractedAt = r.last_interacted_at;
+        }
+      }
+    }
+    const items = [...byEmail.values()].slice(0, 20);
+    return c.json({ items });
+  });
+
+  // --- Cloud Status (always live, no local sync queue needed) ---
+
+  app.get('/api/sync/status', async (c) => {
+    const countRow = await c.env.DB.prepare(
+      `SELECT COUNT(*) AS total FROM messages WHERE direction = 'inbound'`,
+    ).first<{ total: number }>();
+
+    const status: SyncStatusDTO = {
+      isSyncing: false,
+      edgeConfigured: true,
+      mode: 'hybrid',
+      lastSyncAt: new Date().toISOString(),
+      lastSuccessAt: new Date().toISOString(),
+      lastError: null,
+      pendingOnEdge: 0,
+      totalImported: countRow?.total ?? 0,
+    };
+    return c.json(status);
+  });
+
+  app.post('/api/sync/trigger', async (c) => {
+    const countRow = await c.env.DB.prepare(
+      `SELECT COUNT(*) AS total FROM messages WHERE direction = 'inbound'`,
+    ).first<{ total: number }>();
+
+    return c.json({
+      importedCount: 0,
+      ackedCount: 0,
+      status: {
+        isSyncing: false,
+        edgeConfigured: true,
+        mode: 'hybrid',
+        lastSyncAt: new Date().toISOString(),
+        lastSuccessAt: new Date().toISOString(),
+        lastError: null,
+        pendingOnEdge: 0,
+        totalImported: countRow?.total ?? 0,
+      },
+    });
+  });
+
+  // Fallback: serve React SPA static assets from Cloudflare Workers Assets with strict security headers
+  app.all('*', async (c) => {
+    if (c.req.path.startsWith('/api/')) {
+      return c.json({ error: 'NOT_FOUND' }, 404);
+    }
+    if (c.env.ASSETS) {
+      const assetRes = await c.env.ASSETS.fetch(c.req.raw);
+      const headers = new Headers(assetRes.headers);
+      headers.set('X-Frame-Options', 'DENY');
+      headers.set('X-Content-Type-Options', 'nosniff');
+      headers.set('Referrer-Policy', 'no-referrer');
+      headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+      headers.set(
+        'Content-Security-Policy',
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'",
+      );
+      if (new URL(c.req.url).protocol === 'https:') {
+        headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+      }
+      return new Response(assetRes.body, {
+        status: assetRes.status,
+        statusText: assetRes.statusText,
+        headers,
+      });
+    }
+    return c.text('MultiZmail Cloud Webmail API', 200);
+  });
+
+  return app;
+}
+
+const defaultApp = createCloudApp();
+
+export default {
+  async email(message: IncomingEmailMessage, env: CloudEnv): Promise<void> {
+    await handleCloudInboundEmail(message, env);
+  },
+
+  async fetch(request: Request, env: CloudEnv, ctx: ExecutionContext): Promise<Response> {
+    return defaultApp.fetch(request, env, ctx);
+  },
+};

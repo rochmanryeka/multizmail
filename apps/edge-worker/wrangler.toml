@@ -1,0 +1,27 @@
+name = "multibiz-edge-mail-worker"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+# Options:
+# - "d1_only" : 100% free WITHOUT credit card (safe for emails <= 5MB)
+# - "r2"      : Free 10GB/month, supports large attachments up to 25MB (requires R2 activation)
+STORAGE_MODE = "d1_only"
+
+# Optional — set if enabling real-time Hybrid Push via Cloudflare Tunnel:
+# TUNNEL_WEBHOOK_URL = "https://mail-hook.yourdomain.com/api/webhooks/edge-push"
+
+[[d1_databases]]
+binding = "EDGE_DB"
+database_name = "multibiz-edge-queue"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Uncomment block below when using STORAGE_MODE = "r2"
+# [[r2_buckets]]
+# binding = "MAIL_BUCKET"
+# bucket_name = "multibiz-edge-raw-mail"
+
+# Required secrets via CLI (NEVER commit secrets in this file):
+# wrangler secret put EDGE_SYNC_TOKEN
+# wrangler secret put EDGE_WEBHOOK_SECRET

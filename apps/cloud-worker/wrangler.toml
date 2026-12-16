@@ -1,0 +1,39 @@
+name = "multizmail-cloud"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Optional custom domain route (uncomment and replace with your Cloudflare-managed domain)
+# routes = [
+#   { pattern = "mail.yourdomain.com", custom_domain = true }
+# ]
+
+# Serves the built React 19 WebApp (apps/web/dist) on Cloudflare Workers Static Assets
+[assets]
+directory = "../web/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/*", "!/assets/*", "!/favicon.svg"]
+
+[vars]
+# Storage mode for raw .eml archives & attachments:
+# - "d1_only" : 100% free with NO credit card required (5 GB D1 free tier, max ~5 MB per email/file)
+# - "r2"      : 10 GB/month free (requires R2 activation, supports attachments up to 25 MB)
+STORAGE_MODE = "d1_only"
+MAX_OUTBOUND_ATTACHMENT_MB = "10"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "multizmail-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Optional — uncomment when using STORAGE_MODE = "r2"
+# [[r2_buckets]]
+# binding = "MAIL_BUCKET"
+# bucket_name = "multizmail-raw-mail"
+
+# Required secrets (set via CLI, NEVER commit secrets here):
+#   wrangler secret put APP_MASTER_KEY    # 64-char hex (32 bytes) for AES-256-GCM encryption
+#   wrangler secret put ADMIN_PASSWORD    # Strong password to sign in to your webmail UI
+# Optional secret (defaults to domain-separated derivation from APP_MASTER_KEY):
+#   wrangler secret put SESSION_SECRET

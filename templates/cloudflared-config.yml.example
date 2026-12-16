@@ -1,0 +1,13 @@
+# Opsional: Konfigurasi Cloudflare Tunnel untuk Mode Hybrid Push Real-Time
+# KEAMANAN PENTING: Hanya ekspos endpoint /api/webhooks/edge-push (berproteksi HMAC).
+# Jangan pernah mengekspos Webmail UI lokal Anda ke internet publik!
+
+tunnel: REPLACE_WITH_YOUR_TUNNEL_UUID
+credentials-file: /path/to/your/REPLACE_WITH_YOUR_TUNNEL_UUID.json
+
+ingress:
+  - hostname: mail-hook.domainutama.com
+    path: ^/api/webhooks/edge-push$
+    service: http://127.0.0.1:4310
+  # Tolak semua path lain agar antarmuka webmail tetap 100% privat di localhost
+  - service: http_status:404

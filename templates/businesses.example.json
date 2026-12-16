@@ -1,0 +1,51 @@
+{
+  "businesses": [
+    {
+      "name": "Agency Digital Utama",
+      "slug": "agency-utama",
+      "domain": "bisnis-pertama.com",
+      "color": "#2563EB",
+      "identities": [
+        {
+          "email": "founder@bisnis-pertama.com",
+          "displayName": "Founder \u2014 Agency Digital Utama",
+          "signatureText": "Best regards,\nFounder\nAgency Digital Utama | https://bisnis-pertama.com",
+          "signatureHtml": "<p>Best regards,<br/><strong>Founder</strong><br/><span style='color:#64748b'>Agency Digital Utama &middot; bisnis-pertama.com</span></p>",
+          "isDefault": true
+        },
+        {
+          "email": "sales@bisnis-pertama.com",
+          "displayName": "Sales Team \u2014 Agency Digital Utama",
+          "signatureText": "Salam hangat,\nTim Sales Agency Digital Utama",
+          "signatureHtml": "<p>Salam hangat,<br/><strong>Tim Sales</strong> &mdash; Agency Digital Utama</p>",
+          "isDefault": false
+        }
+      ],
+      "provider": {
+        "providerType": "resend",
+        "dkimSelector": "resend",
+        "note": "Masukkan API key asli lewat Settings UI atau seed script lokal (akan dienkripsi AES-256-GCM)"
+      }
+    },
+    {
+      "name": "Produk SaaS Kedua",
+      "slug": "produk-kedua",
+      "domain": "bisnis-kedua.id",
+      "color": "#10B981",
+      "identities": [
+        {
+          "email": "hello@bisnis-kedua.id",
+          "displayName": "Hello \u2014 Produk SaaS Kedua",
+          "signatureText": "Cheers,\nProduk SaaS Kedua Support",
+          "signatureHtml": "<p>Cheers,<br/><strong>Produk SaaS Kedua</strong></p>",
+          "isDefault": true
+        }
+      ],
+      "provider": {
+        "providerType": "smtp",
+        "dkimSelector": "mail",
+        "note": "Contoh SMTP Relay: smtp-relay.brevo.com port 587 atau mail.smtp2go.com port 587"
+      }
+    }
+  ]
+}

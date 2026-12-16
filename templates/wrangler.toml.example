@@ -1,0 +1,27 @@
+name = "multibiz-edge-mail-worker"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+# Pilihan:
+# - "d1_only" : 100% gratis TANPA kartu kredit (aman untuk email <= 5MB)
+# - "r2"      : Gratis 10GB/bln, mendukung lampiran besar hingga 25MB (butuh aktivasi R2)
+STORAGE_MODE = "d1_only"
+
+# Opsional — isi jika ingin mengaktifkan Hybrid Push real-time via Cloudflare Tunnel:
+# TUNNEL_WEBHOOK_URL = "https://mail-hook.domainutama.com/api/webhooks/edge-push"
+
+[[d1_databases]]
+binding = "EDGE_DB"
+database_name = "multibiz-edge-queue"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Uncomment blok di bawah jika menggunakan STORAGE_MODE = "r2"
+# [[r2_buckets]]
+# binding = "MAIL_BUCKET"
+# bucket_name = "multibiz-edge-raw-mail"
+
+# Wajib diset via CLI (JANGAN tulis rahasia di file ini):
+# wrangler secret put EDGE_SYNC_TOKEN
+# wrangler secret put EDGE_WEBHOOK_SECRET

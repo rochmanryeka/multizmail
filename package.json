@@ -1,0 +1,24 @@
+{
+  "name": "multizmail",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@12.29.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "concurrently -n server,web -c blue,green \"pnpm --filter @multibiz/server dev\" \"pnpm --filter @multibiz/web dev\"",
+    "dev:cloud": "pnpm --filter @multibiz/web build && pnpm --filter @multibiz/cloud-worker dev",
+    "deploy:cloud": "pnpm --filter @multibiz/shared build && pnpm --filter @multibiz/web build && pnpm --filter @multibiz/cloud-worker run deploy",
+    "deploy:cloud:prod": "pnpm --filter @multibiz/shared build && pnpm --filter @multibiz/web build && pnpm --filter @multibiz/cloud-worker run deploy:prod",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "start": "pnpm --filter @multibiz/server start"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}
