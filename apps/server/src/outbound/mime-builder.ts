@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
-import type { EmailAddress } from '@multibiz/shared';
+import { stripHeaderCrlf, type EmailAddress } from '@multibiz/shared';
 
 export interface OutboundAttachmentInput {
   id: string;
@@ -74,7 +74,7 @@ export function htmlToPlainText(html: string): string {
 }
 
 export function normalizeReplySubject(subject: string, isReply: boolean): string {
-  const trimmed = subject.trim() || '(No Subject)';
+  const trimmed = stripHeaderCrlf(subject) || '(No Subject)';
   if (!isReply) return trimmed;
   if (/^re:\s*/i.test(trimmed)) {
     return trimmed.replace(/^(re:\s*)+/i, 'Re: ');
@@ -101,8 +101,8 @@ export async function buildOutboundEmail(
 
   const cc = input.cc ?? [];
   const bcc = input.bcc ?? [];
-  const references = [...new Set((input.references ?? []).filter(Boolean))];
-  const inReplyTo = input.inReplyTo?.trim() || undefined;
+  const references = [...new Set((input.references ?? []).map(stripHeaderCrlf).filter(Boolean))];
+  const inReplyTo = input.inReplyTo ? stripHeaderCrlf(input.inReplyTo) || undefined : undefined;
   if (inReplyTo && !references.includes(inReplyTo)) {
     references.push(inReplyTo);
   }

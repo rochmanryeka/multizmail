@@ -4,6 +4,9 @@ import {
   createBusinessSchema,
   createIdentityInputSchema,
   createLabelSchema,
+  dkimSelectorSchema,
+  escapeHtmlText,
+  escapeLikePattern,
   parseSearchQuery,
   sendEmailRequestSchema,
   testProviderSchema,
@@ -42,6 +45,7 @@ import {
   encryptJson,
   getCookieValue,
   hashClientIp,
+  HOST_SESSION_COOKIE_NAME,
   SESSION_COOKIE_NAME,
   verifyAdminPassword,
   verifySessionToken,
@@ -93,21 +97,40 @@ function escapeFtsTerm(term: string): string {
 }
 
 const LOGIN_MAX_FAILURES = 5;
+const LOGIN_GLOBAL_MAX_FAILURES = 25;
 const LOGIN_WINDOW_SEC = 15 * 60; // 15 minutes
 const LOGIN_LOCKOUT_SEC = 15 * 60; // 15 minutes
+const LOGIN_GLOBAL_KEY = 'global:login';
 const SAFE_INLINE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const D1_IN_CHUNK_SIZE = 50;
+
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+async function readJsonBody(
+  req: Request,
+): Promise<{ ok: true; data: unknown } | { ok: false }> {
+  try {
+    return { ok: true, data: await req.json() };
+  } catch {
+    return { ok: false };
+  }
+}
 
 async function getSessionSigningKey(env: CloudEnv): Promise<string> {
-  return deriveSessionSigningKey(env.SESSION_SECRET, env.APP_MASTER_KEY);
+  return deriveSessionSigningKey(env.SESSION_SECRET, env.APP_MASTER_KEY, env.ADMIN_PASSWORD);
 }
 
 function getClientIp(req: Request): string {
+  // Only trust Cloudflare's edge-injected header (never spoofable X-Forwarded-For)
   const cfIp = req.headers.get('cf-connecting-ip')?.trim();
-  if (cfIp) return cfIp;
-  const xff = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
-  if (xff) return xff;
-  return 'unknown';
+  return cfIp || 'unknown';
 }
 
 async function isSessionRevoked(db: D1Database, sessionId: string): Promise<boolean> {
@@ -117,9 +140,13 @@ async function isSessionRevoked(db: D1Database, sessionId: string): Promise<bool
       .bind(sessionId)
       .first<{ session_id: string }>();
     return Boolean(row);
-  } catch {
-    // Graceful fallback only if migration 0002 has not been applied yet
-    return false;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : '';
+    // Graceful fallback ONLY if migration 0002 has not been applied yet; fail-closed otherwise
+    if (msg.includes('no such table')) {
+      return false;
+    }
+    return true;
   }
 }
 
@@ -129,7 +156,9 @@ async function verifyActiveSession(
 ): Promise<{ authenticated: boolean; sessionId?: string; expiresAt?: number }> {
   const signingKey = await getSessionSigningKey(env);
   if (!signingKey) return { authenticated: false };
-  const token = getCookieValue(cookieHeader, SESSION_COOKIE_NAME);
+  const token =
+    getCookieValue(cookieHeader, HOST_SESSION_COOKIE_NAME) ??
+    getCookieValue(cookieHeader, SESSION_COOKIE_NAME);
   const verified = await verifySessionToken(token, signingKey);
   if (!verified.valid || !verified.sessionId) {
     return { authenticated: false };
@@ -290,12 +319,20 @@ async function saveEncryptedProviderD1(
 export function createCloudApp(fetchImpl: typeof fetch = fetch) {
   const app = new Hono<{ Bindings: CloudEnv }>();
 
-  // Security headers + Origin CSRF defense-in-depth on all API responses
+  // Global error handler — never leak raw SQL/stack traces to clients
+  app.onError((err, c) => {
+    console.error('[cloud-worker error]', err.message);
+    return c.json({ error: 'INTERNAL_ERROR', message: 'Internal server error' }, 500);
+  });
+
+  // Security headers + Origin/Referer/Content-Type CSRF defense-in-depth on all API responses
   app.use('/api/*', async (c, next) => {
+    const method = c.req.method.toUpperCase();
     // Defense-in-depth CSRF check for browser state-mutating requests
-    if (MUTATING_METHODS.has(c.req.method.toUpperCase())) {
+    if (MUTATING_METHODS.has(method)) {
       const requestOrigin = new URL(c.req.url).origin;
       const originHeader = c.req.header('origin')?.trim();
+      const refererHeader = c.req.header('referer')?.trim();
       const fetchSite = c.req.header('sec-fetch-site')?.trim().toLowerCase();
 
       if (originHeader && originHeader !== requestOrigin) {
@@ -304,10 +341,40 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
           403,
         );
       }
+      if (!originHeader && refererHeader) {
+        try {
+          if (new URL(refererHeader).origin !== requestOrigin) {
+            return c.json(
+              { error: 'CSRF_REFERER_MISMATCH', message: 'Cross-origin referer blocked' },
+              403,
+            );
+          }
+        } catch {
+          return c.json(
+            { error: 'CSRF_REFERER_INVALID', message: 'Invalid referer header' },
+            403,
+          );
+        }
+      }
       if (fetchSite === 'cross-site') {
         return c.json(
           { error: 'CSRF_CROSS_SITE_BLOCKED', message: 'Cross-site request blocked' },
           403,
+        );
+      }
+
+      // Reject CORS-safelisted simple content types (e.g. text/plain, form-urlencoded) on JSON routes
+      const isMultipartRoute = c.req.path.endsWith('/attachments');
+      const isBodylessAction =
+        method === 'DELETE' ||
+        c.req.path === '/api/auth/logout' ||
+        c.req.path === '/api/sync/trigger' ||
+        c.req.path.endsWith('/provider/test');
+      const ct = (c.req.header('content-type') ?? '').toLowerCase();
+      if (!isMultipartRoute && !isBodylessAction && !ct.includes('application/json')) {
+        return c.json(
+          { error: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must be application/json' },
+          415,
         );
       }
     }
@@ -360,21 +427,36 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
     const nowSec = Math.floor(Date.now() / 1000);
     const ipHash = await hashClientIp(getClientIp(c.req.raw), signingKey);
 
-    // Check IP lockout window
-    let currentLimit: { failed_count: number; first_failed_at: number; locked_until: number } | null =
-      null;
+    type LimitRow = { failed_count: number; first_failed_at: number; locked_until: number };
+    // Check both per-IP and global lockout windows (defends against distributed brute force)
+    let currentLimit: LimitRow | null = null;
+    let globalLimit: LimitRow | null = null;
     try {
-      currentLimit = await c.env.DB.prepare(
-        `SELECT failed_count, first_failed_at, locked_until FROM login_rate_limits WHERE ip_hash = ?`,
-      )
-        .bind(ipHash)
-        .first<{ failed_count: number; first_failed_at: number; locked_until: number }>();
-    } catch {
-      currentLimit = null;
+      [currentLimit, globalLimit] = await Promise.all([
+        c.env.DB.prepare(
+          `SELECT failed_count, first_failed_at, locked_until FROM login_rate_limits WHERE ip_hash = ?`,
+        )
+          .bind(ipHash)
+          .first<LimitRow>(),
+        c.env.DB.prepare(
+          `SELECT failed_count, first_failed_at, locked_until FROM login_rate_limits WHERE ip_hash = ?`,
+        )
+          .bind(LOGIN_GLOBAL_KEY)
+          .first<LimitRow>(),
+      ]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      if (!msg.includes('no such table')) {
+        return c.json({ error: 'SERVICE_UNAVAILABLE', message: 'Auth service temporarily unavailable' }, 503);
+      }
     }
 
-    if (currentLimit && currentLimit.locked_until > nowSec) {
-      const retryAfter = Math.max(1, currentLimit.locked_until - nowSec);
+    const activeLockUntil = Math.max(
+      currentLimit?.locked_until ?? 0,
+      globalLimit?.locked_until ?? 0,
+    );
+    if (activeLockUntil > nowSec) {
+      const retryAfter = Math.max(1, activeLockUntil - nowSec);
       c.header('Retry-After', String(retryAfter));
       return c.json(
         {
@@ -385,34 +467,49 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       );
     }
 
-    let body: { password?: string };
-    try {
-      body = (await c.req.json()) as { password?: string };
-    } catch {
+    const parsedBody = await readJsonBody(c.req.raw);
+    if (!parsedBody.ok || typeof parsedBody.data !== 'object' || parsedBody.data === null) {
       return c.json({ error: 'INVALID_JSON' }, 400);
     }
+    const rawPassword = (parsedBody.data as { password?: unknown }).password;
+    if (typeof rawPassword !== 'string' || rawPassword.length === 0 || rawPassword.length > 512) {
+      return c.json({ error: 'INVALID_CREDENTIALS', message: 'Incorrect password' }, 401);
+    }
 
-    const ok = await verifyAdminPassword(body.password ?? '', c.env.ADMIN_PASSWORD);
+    const ok = await verifyAdminPassword(rawPassword, c.env.ADMIN_PASSWORD);
     if (!ok) {
       try {
-        const withinWindow =
-          currentLimit !== null && nowSec - currentLimit.first_failed_at <= LOGIN_WINDOW_SEC;
-        const nextCount = withinWindow && currentLimit ? currentLimit.failed_count + 1 : 1;
-        const firstFailed = withinWindow && currentLimit ? currentLimit.first_failed_at : nowSec;
-        const lockedUntil = nextCount >= LOGIN_MAX_FAILURES ? nowSec + LOGIN_LOCKOUT_SEC : 0;
+        const recordFailure = (row: LimitRow | null, maxAttempts: number) => {
+          const withinWindow = row !== null && nowSec - row.first_failed_at <= LOGIN_WINDOW_SEC;
+          const nextCount = withinWindow && row ? row.failed_count + 1 : 1;
+          const firstFailed = withinWindow && row ? row.first_failed_at : nowSec;
+          const lockedUntil = nextCount >= maxAttempts ? nowSec + LOGIN_LOCKOUT_SEC : 0;
+          return { nextCount, firstFailed, lockedUntil };
+        };
 
-        await c.env.DB.prepare(
-          `INSERT INTO login_rate_limits (ip_hash, failed_count, first_failed_at, locked_until)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(ip_hash) DO UPDATE SET
-             failed_count = excluded.failed_count,
-             first_failed_at = excluded.first_failed_at,
-             locked_until = excluded.locked_until`,
-        )
-          .bind(ipHash, nextCount, firstFailed, lockedUntil)
-          .run();
+        const ipNext = recordFailure(currentLimit, LOGIN_MAX_FAILURES);
+        const globalNext = recordFailure(globalLimit, LOGIN_GLOBAL_MAX_FAILURES);
 
-        if (lockedUntil > nowSec) {
+        await c.env.DB.batch([
+          c.env.DB.prepare(
+            `INSERT INTO login_rate_limits (ip_hash, failed_count, first_failed_at, locked_until)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(ip_hash) DO UPDATE SET
+               failed_count = excluded.failed_count,
+               first_failed_at = excluded.first_failed_at,
+               locked_until = excluded.locked_until`,
+          ).bind(ipHash, ipNext.nextCount, ipNext.firstFailed, ipNext.lockedUntil),
+          c.env.DB.prepare(
+            `INSERT INTO login_rate_limits (ip_hash, failed_count, first_failed_at, locked_until)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(ip_hash) DO UPDATE SET
+               failed_count = excluded.failed_count,
+               first_failed_at = excluded.first_failed_at,
+               locked_until = excluded.locked_until`,
+          ).bind(LOGIN_GLOBAL_KEY, globalNext.nextCount, globalNext.firstFailed, globalNext.lockedUntil),
+        ]);
+
+        if (ipNext.lockedUntil > nowSec || globalNext.lockedUntil > nowSec) {
           c.header('Retry-After', String(LOGIN_LOCKOUT_SEC));
           return c.json(
             {
@@ -423,7 +520,7 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
           );
         }
       } catch {
-        // Ignore if rate-limit table is unavailable
+        // Ignore only if migration 0002 has not been applied yet
       }
       return c.json({ error: 'INVALID_CREDENTIALS', message: 'Incorrect password' }, 401);
     }
@@ -440,11 +537,12 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
 
     const created = await createSessionToken(signingKey, nowSec);
     const isHttps = new URL(c.req.url).protocol === 'https:';
+    const cookieName = isHttps ? HOST_SESSION_COOKIE_NAME : SESSION_COOKIE_NAME;
     const cookieParts = [
-      `${SESSION_COOKIE_NAME}=${encodeURIComponent(created.token)}`,
+      `${cookieName}=${encodeURIComponent(created.token)}`,
       'Path=/',
       'HttpOnly',
-      'SameSite=Lax',
+      'SameSite=Strict',
       `Max-Age=${7 * 24 * 60 * 60}`,
     ];
     if (isHttps) cookieParts.push('Secure');
@@ -469,11 +567,12 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
     }
 
     const isHttps = new URL(c.req.url).protocol === 'https:';
+    const cookieName = isHttps ? HOST_SESSION_COOKIE_NAME : SESSION_COOKIE_NAME;
     const parts = [
-      `${SESSION_COOKIE_NAME}=`,
+      `${cookieName}=`,
       'Path=/',
       'HttpOnly',
-      'SameSite=Lax',
+      'SameSite=Strict',
       'Max-Age=0',
     ];
     if (isHttps) parts.push('Secure');
@@ -583,7 +682,9 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
   });
 
   app.post('/api/businesses', async (c) => {
-    const parsed = createBusinessSchema.safeParse(await c.req.json());
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = createBusinessSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
@@ -650,17 +751,19 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       };
       return c.json(dto, 201);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Database error';
+      const msg = err instanceof Error ? err.message : '';
       if (msg.includes('UNIQUE')) {
         return c.json({ error: 'CONFLICT', message: 'Slug, domain, or email already exists' }, 409);
       }
-      return c.json({ error: 'INTERNAL_ERROR', message: msg }, 500);
+      return c.json({ error: 'INTERNAL_ERROR', message: 'Failed to create business' }, 500);
     }
   });
 
   app.patch('/api/businesses/:id', async (c) => {
     const id = c.req.param('id');
-    const parsed = updateBusinessSchema.safeParse(await c.req.json());
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = updateBusinessSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
@@ -699,6 +802,30 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
     if (!biz) return c.json({ error: 'NOT_FOUND' }, 404);
     if (biz.is_system === 1) return c.json({ error: 'FORBIDDEN' }, 403);
 
+    // Purge stored raw .eml & attachment blobs before cascade-deleting DB rows
+    const [msgBlobs, attBlobs] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT raw_blob_key, storage_mode FROM messages WHERE business_id = ? AND raw_blob_key IS NOT NULL`,
+      )
+        .bind(id)
+        .all<{ raw_blob_key: string; storage_mode: StorageMode }>(),
+      c.env.DB.prepare(
+        `SELECT a.blob_key, a.storage_mode
+         FROM attachments a
+         LEFT JOIN messages m ON m.id = a.message_id
+         LEFT JOIN drafts d ON d.id = a.draft_id
+         WHERE m.business_id = ? OR d.business_id = ?`,
+      )
+        .bind(id, id)
+        .all<{ blob_key: string; storage_mode: StorageMode }>(),
+    ]);
+    for (const b of msgBlobs.results ?? []) {
+      await deleteBlob(c.env, b.raw_blob_key, b.storage_mode);
+    }
+    for (const a of attBlobs.results ?? []) {
+      await deleteBlob(c.env, a.blob_key, a.storage_mode);
+    }
+
     await c.env.DB.prepare(`DELETE FROM businesses WHERE id = ?`).bind(id).run();
     return c.json({ ok: true, deletedId: id });
   });
@@ -712,7 +839,9 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       .first();
     if (!biz) return c.json({ error: 'NOT_FOUND' }, 404);
 
-    const parsed = createIdentityInputSchema.safeParse(await c.req.json());
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = createIdentityInputSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
@@ -755,11 +884,11 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       };
       return c.json(dto, 201);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Database error';
+      const msg = err instanceof Error ? err.message : '';
       if (msg.includes('UNIQUE')) {
         return c.json({ error: 'CONFLICT', message: 'Identity email already exists' }, 409);
       }
-      return c.json({ error: 'INTERNAL_ERROR', message: msg }, 500);
+      return c.json({ error: 'INTERNAL_ERROR', message: 'Failed to create identity' }, 500);
     }
   });
 
@@ -778,7 +907,9 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       }>();
     if (!existing) return c.json({ error: 'NOT_FOUND' }, 404);
 
-    const parsed = updateIdentityInputSchema.safeParse(await c.req.json());
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = updateIdentityInputSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
@@ -823,7 +954,9 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       .first();
     if (!biz) return c.json({ error: 'NOT_FOUND' }, 404);
 
-    const parsed = upsertProviderSchema.safeParse(await c.req.json());
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = upsertProviderSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
@@ -896,8 +1029,8 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
           to: [{ address: parsed.data.testEmail }],
           cc: [],
           bcc: [],
-          subject: `MultiBiz Cloud Test — ${biz.name}`,
-          html: `<p>Hello! This is an anti-spam deliverability test email from <strong>${biz.name}</strong> (${biz.domain}) running on Cloudflare Free Tier.</p>`,
+          subject: `MultiZmail Cloud Test — ${biz.name}`,
+          html: `<p>Hello! This is an anti-spam deliverability test email from <strong>${escapeHtmlText(biz.name)}</strong> (${escapeHtmlText(biz.domain)}) running on Cloudflare Free Tier.</p>`,
           text: `Hello! This is an anti-spam deliverability test email from ${biz.name} (${biz.domain}) running on Cloudflare Free Tier.`,
           references: [],
           attachments: [],
@@ -933,8 +1066,12 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       .first<{ domain: string; dkim_selector: string | null }>();
 
     if (!biz) return c.json({ error: 'NOT_FOUND' }, 404);
-    const selector = c.req.query('dkimSelector')?.trim() || biz.dkim_selector || 'default';
-    const result = await checkDomainDnsCloud(biz.domain, selector, fetchImpl);
+    const rawSelector = c.req.query('dkimSelector')?.trim() || biz.dkim_selector || 'default';
+    const parsedSelector = dkimSelectorSchema.safeParse(rawSelector);
+    if (!parsedSelector.success) {
+      return c.json({ error: 'VALIDATION_ERROR', message: 'Invalid DKIM selector' }, 400);
+    }
+    const result = await checkDomainDnsCloud(biz.domain, parsedSelector.data, fetchImpl);
     return c.json(result);
   });
 
@@ -944,7 +1081,7 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
     const businessId = c.req.query('businessId')?.trim() || '';
     const folderParam = c.req.query('folder')?.trim().toLowerCase() || 'inbox';
     const labelId = c.req.query('labelId')?.trim() || '';
-    const q = c.req.query('q')?.trim() || '';
+    const q = (c.req.query('q')?.trim() || '').slice(0, 300);
     const cursor = c.req.query('cursor')?.trim() || '';
     const rawLimit = Number(c.req.query('limit') ?? '50');
     const limit = Number.isFinite(rawLimit)
@@ -995,23 +1132,25 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
     else if (parsedQ.isUnread === false) where.push('t.unread_count = 0');
     if (parsedQ.isStarred === true) where.push('t.is_starred = 1');
 
-    for (const bizFilter of parsedQ.biz) {
-      where.push('(LOWER(b.slug) LIKE ? OR LOWER(b.domain) LIKE ? OR LOWER(b.name) LIKE ?)');
-      const pat = `%${bizFilter}%`;
+    for (const bizFilter of parsedQ.biz.slice(0, 5)) {
+      where.push(
+        "(LOWER(b.slug) LIKE ? ESCAPE '\\' OR LOWER(b.domain) LIKE ? ESCAPE '\\' OR LOWER(b.name) LIKE ? ESCAPE '\\')",
+      );
+      const pat = `%${escapeLikePattern(bizFilter)}%`;
       params.push(pat, pat, pat);
     }
-    for (const fromFilter of parsedQ.from) {
+    for (const fromFilter of parsedQ.from.slice(0, 5)) {
       where.push(
-        `EXISTS (SELECT 1 FROM messages mf WHERE mf.thread_id = t.id AND (LOWER(mf.from_address) LIKE ? OR LOWER(mf.from_name) LIKE ?))`,
+        `EXISTS (SELECT 1 FROM messages mf WHERE mf.thread_id = t.id AND (LOWER(mf.from_address) LIKE ? ESCAPE '\\' OR LOWER(mf.from_name) LIKE ? ESCAPE '\\'))`,
       );
-      const pat = `%${fromFilter}%`;
+      const pat = `%${escapeLikePattern(fromFilter)}%`;
       params.push(pat, pat);
     }
-    for (const toFilter of parsedQ.to) {
+    for (const toFilter of parsedQ.to.slice(0, 5)) {
       where.push(
-        `EXISTS (SELECT 1 FROM messages mt WHERE mt.thread_id = t.id AND LOWER(mt.to_json) LIKE ?)`,
+        `EXISTS (SELECT 1 FROM messages mt WHERE mt.thread_id = t.id AND LOWER(mt.to_json) LIKE ? ESCAPE '\\')`,
       );
-      params.push(`%${toFilter}%`);
+      params.push(`%${escapeLikePattern(toFilter)}%`);
     }
 
     if (parsedQ.freeText) {
@@ -1019,9 +1158,9 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       if (ftsMatch) {
         where.push(
           `(t.id IN (SELECT thread_id FROM messages_fts WHERE messages_fts MATCH ?)
-            OR EXISTS (SELECT 1 FROM attachments a JOIN messages ma ON ma.id = a.message_id WHERE ma.thread_id = t.id AND LOWER(a.filename) LIKE ?))`,
+            OR EXISTS (SELECT 1 FROM attachments a JOIN messages ma ON ma.id = a.message_id WHERE ma.thread_id = t.id AND LOWER(a.filename) LIKE ? ESCAPE '\\'))`,
         );
-        params.push(ftsMatch, `%${parsedQ.freeText.toLowerCase()}%`);
+        params.push(ftsMatch, `%${escapeLikePattern(parsedQ.freeText.toLowerCase())}%`);
       }
     }
 
@@ -1072,27 +1211,28 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
 
     const labelsByThread = new Map<string, LabelDTO[]>();
     if (sliced.length > 0) {
-      const ids = sliced.map((r) => r.id);
-      const ph = ids.map(() => '?').join(',');
-      const lblRes = await c.env.DB.prepare(
-        `SELECT tl.thread_id, l.id, l.business_id, l.name, l.color
-         FROM thread_labels tl
-         JOIN labels l ON l.id = tl.label_id
-         WHERE tl.thread_id IN (${ph})`,
-      )
-        .bind(...ids)
-        .all<{
-          thread_id: string;
-          id: string;
-          business_id: string | null;
-          name: string;
-          color: string;
-        }>();
+      for (const idChunk of chunkArray(sliced.map((r) => r.id), D1_IN_CHUNK_SIZE)) {
+        const ph = idChunk.map(() => '?').join(',');
+        const lblRes = await c.env.DB.prepare(
+          `SELECT tl.thread_id, l.id, l.business_id, l.name, l.color
+           FROM thread_labels tl
+           JOIN labels l ON l.id = tl.label_id
+           WHERE tl.thread_id IN (${ph})`,
+        )
+          .bind(...idChunk)
+          .all<{
+            thread_id: string;
+            id: string;
+            business_id: string | null;
+            name: string;
+            color: string;
+          }>();
 
-      for (const lr of lblRes.results ?? []) {
-        const list = labelsByThread.get(lr.thread_id) ?? [];
-        list.push({ id: lr.id, businessId: lr.business_id, name: lr.name, color: lr.color });
-        labelsByThread.set(lr.thread_id, list);
+        for (const lr of lblRes.results ?? []) {
+          const list = labelsByThread.get(lr.thread_id) ?? [];
+          list.push({ id: lr.id, businessId: lr.business_id, name: lr.name, color: lr.color });
+          labelsByThread.set(lr.thread_id, list);
+        }
       }
     }
 
@@ -1265,19 +1405,25 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
   });
 
   app.patch('/api/threads/bulk', async (c) => {
-    const parsed = bulkThreadRequestSchema.safeParse(await c.req.json());
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = bulkThreadRequestSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
 
     const { threadIds, action, labelId } = parsed.data;
-    const ph = threadIds.map(() => '?').join(',');
+    // Chunk IN(...) clauses to stay safely below Cloudflare D1's 100 bound parameter limit
+    const chunks = chunkArray(threadIds, D1_IN_CHUNK_SIZE);
 
     switch (action) {
       case 'read':
-        await c.env.DB.prepare(`UPDATE messages SET is_read = 1 WHERE thread_id IN (${ph})`)
-          .bind(...threadIds)
-          .run();
+        for (const chunk of chunks) {
+          const ph = chunk.map(() => '?').join(',');
+          await c.env.DB.prepare(`UPDATE messages SET is_read = 1 WHERE thread_id IN (${ph})`)
+            .bind(...chunk)
+            .run();
+        }
         for (const tid of threadIds) await recalculateThreadStatsD1(c.env.DB, tid);
         break;
       case 'unread':
@@ -1292,80 +1438,96 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
         }
         break;
       case 'star':
-        await c.env.DB.prepare(
-          `UPDATE threads SET is_starred = 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-           WHERE id IN (${ph})`,
-        )
-          .bind(...threadIds)
-          .run();
+        for (const chunk of chunks) {
+          const ph = chunk.map(() => '?').join(',');
+          await c.env.DB.prepare(
+            `UPDATE threads SET is_starred = 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id IN (${ph})`,
+          )
+            .bind(...chunk)
+            .run();
+        }
         break;
       case 'unstar':
-        await c.env.DB.batch([
-          c.env.DB.prepare(
-            `UPDATE threads SET is_starred = 0, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE id IN (${ph})`,
-          ).bind(...threadIds),
-          c.env.DB.prepare(`UPDATE messages SET is_starred = 0 WHERE thread_id IN (${ph})`).bind(
-            ...threadIds,
-          ),
-        ]);
+        for (const chunk of chunks) {
+          const ph = chunk.map(() => '?').join(',');
+          await c.env.DB.batch([
+            c.env.DB.prepare(
+              `UPDATE threads SET is_starred = 0, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+               WHERE id IN (${ph})`,
+            ).bind(...chunk),
+            c.env.DB.prepare(`UPDATE messages SET is_starred = 0 WHERE thread_id IN (${ph})`).bind(
+              ...chunk,
+            ),
+          ]);
+        }
         break;
       case 'archive':
       case 'inbox':
       case 'trash':
       case 'spam':
-        await c.env.DB.prepare(
-          `UPDATE threads SET folder = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-           WHERE id IN (${ph})`,
-        )
-          .bind(action, ...threadIds)
-          .run();
+        for (const chunk of chunks) {
+          const ph = chunk.map(() => '?').join(',');
+          await c.env.DB.prepare(
+            `UPDATE threads SET folder = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id IN (${ph})`,
+          )
+            .bind(action, ...chunk)
+            .run();
+        }
         break;
       case 'delete_forever': {
-        // Clean up stored blobs before deleting threads
-        const msgBlobs = await c.env.DB.prepare(
-          `SELECT raw_blob_key, storage_mode FROM messages WHERE thread_id IN (${ph}) AND raw_blob_key IS NOT NULL`,
-        )
-          .bind(...threadIds)
-          .all<{ raw_blob_key: string; storage_mode: StorageMode }>();
+        for (const chunk of chunks) {
+          const ph = chunk.map(() => '?').join(',');
+          const msgBlobs = await c.env.DB.prepare(
+            `SELECT raw_blob_key, storage_mode FROM messages WHERE thread_id IN (${ph}) AND raw_blob_key IS NOT NULL`,
+          )
+            .bind(...chunk)
+            .all<{ raw_blob_key: string; storage_mode: StorageMode }>();
 
-        const attBlobs = await c.env.DB.prepare(
-          `SELECT a.blob_key, a.storage_mode
-           FROM attachments a JOIN messages m ON m.id = a.message_id
-           WHERE m.thread_id IN (${ph})`,
-        )
-          .bind(...threadIds)
-          .all<{ blob_key: string; storage_mode: StorageMode }>();
+          const attBlobs = await c.env.DB.prepare(
+            `SELECT a.blob_key, a.storage_mode
+             FROM attachments a JOIN messages m ON m.id = a.message_id
+             WHERE m.thread_id IN (${ph})`,
+          )
+            .bind(...chunk)
+            .all<{ blob_key: string; storage_mode: StorageMode }>();
 
-        for (const b of msgBlobs.results ?? []) {
-          await deleteBlob(c.env, b.raw_blob_key, b.storage_mode);
+          for (const b of msgBlobs.results ?? []) {
+            await deleteBlob(c.env, b.raw_blob_key, b.storage_mode);
+          }
+          for (const a of attBlobs.results ?? []) {
+            await deleteBlob(c.env, a.blob_key, a.storage_mode);
+          }
+          await c.env.DB.prepare(`DELETE FROM threads WHERE id IN (${ph})`)
+            .bind(...chunk)
+            .run();
         }
-        for (const a of attBlobs.results ?? []) {
-          await deleteBlob(c.env, a.blob_key, a.storage_mode);
-        }
-        await c.env.DB.prepare(`DELETE FROM threads WHERE id IN (${ph})`)
-          .bind(...threadIds)
-          .run();
         break;
       }
       case 'add_label':
         if (labelId) {
-          await c.env.DB.batch(
-            threadIds.map((tid) =>
-              c.env.DB.prepare(
-                `INSERT OR IGNORE INTO thread_labels (thread_id, label_id) VALUES (?, ?)`,
-              ).bind(tid, labelId),
-            ),
-          );
+          for (const chunk of chunks) {
+            await c.env.DB.batch(
+              chunk.map((tid) =>
+                c.env.DB.prepare(
+                  `INSERT OR IGNORE INTO thread_labels (thread_id, label_id) VALUES (?, ?)`,
+                ).bind(tid, labelId),
+              ),
+            );
+          }
         }
         break;
       case 'remove_label':
         if (labelId) {
-          await c.env.DB.prepare(
-            `DELETE FROM thread_labels WHERE label_id = ? AND thread_id IN (${ph})`,
-          )
-            .bind(labelId, ...threadIds)
-            .run();
+          for (const chunk of chunks) {
+            const ph = chunk.map(() => '?').join(',');
+            await c.env.DB.prepare(
+              `DELETE FROM thread_labels WHERE label_id = ? AND thread_id IN (${ph})`,
+            )
+              .bind(labelId, ...chunk)
+              .run();
+          }
         }
         break;
     }
@@ -1530,7 +1692,9 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
   });
 
   app.post('/api/drafts', async (c) => {
-    const parsed = upsertDraftSchema.safeParse(await c.req.json());
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = upsertDraftSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
@@ -1587,7 +1751,9 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       .first();
     if (!existing) return c.json({ error: 'NOT_FOUND' }, 404);
 
-    const parsed = upsertDraftSchema.safeParse(await c.req.json());
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = upsertDraftSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
@@ -1708,7 +1874,9 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
   });
 
   app.post('/api/send', async (c) => {
-    const parsed = sendEmailRequestSchema.safeParse(await c.req.json());
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = sendEmailRequestSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
@@ -1740,14 +1908,14 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       );
     }
 
-    // Resolve threading headers
+    // Resolve threading headers strictly within the same business
     let inReplyTo: string | undefined;
     let references: string[] = [];
     if (req.replyToMessageId) {
       const parent = await c.env.DB.prepare(
-        `SELECT rfc_message_id, references_json FROM messages WHERE id = ?`,
+        `SELECT rfc_message_id, references_json FROM messages WHERE id = ? AND business_id = ?`,
       )
-        .bind(req.replyToMessageId)
+        .bind(req.replyToMessageId, req.businessId)
         .first<{ rfc_message_id: string | null; references_json: string }>();
       if (parent) {
         inReplyTo = parent.rfc_message_id ?? undefined;
@@ -1758,27 +1926,54 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       }
     }
 
-    // Load attachments
+    // Load attachments strictly from unattached drafts belonging to this business (prevents cross-business IDOR)
     const attachments: CloudOutboundAttachment[] = [];
+    const verifiedAttIds: string[] = [];
     const attIds = req.attachmentIds ?? [];
     if (attIds.length > 0) {
       const ph = attIds.map(() => '?').join(',');
-      const attRows = await c.env.DB.prepare(
-        `SELECT id, filename, mime_type, blob_key, storage_mode FROM attachments WHERE id IN (${ph})`,
-      )
-        .bind(...attIds)
-        .all<{
-          id: string;
-          filename: string;
-          mime_type: string;
-          blob_key: string;
-          storage_mode: StorageMode;
-        }>();
+      const attRows = req.draftId
+        ? await c.env.DB.prepare(
+            `SELECT a.id, a.filename, a.mime_type, a.blob_key, a.storage_mode
+             FROM attachments a
+             JOIN drafts d ON d.id = a.draft_id
+             WHERE a.message_id IS NULL AND a.draft_id = ? AND d.business_id = ? AND a.id IN (${ph})`,
+          )
+            .bind(req.draftId, req.businessId, ...attIds)
+            .all<{
+              id: string;
+              filename: string;
+              mime_type: string;
+              blob_key: string;
+              storage_mode: StorageMode;
+            }>()
+        : await c.env.DB.prepare(
+            `SELECT a.id, a.filename, a.mime_type, a.blob_key, a.storage_mode
+             FROM attachments a
+             JOIN drafts d ON d.id = a.draft_id
+             WHERE a.message_id IS NULL AND d.business_id = ? AND a.id IN (${ph})`,
+          )
+            .bind(req.businessId, ...attIds)
+            .all<{
+              id: string;
+              filename: string;
+              mime_type: string;
+              blob_key: string;
+              storage_mode: StorageMode;
+            }>();
+
+      if ((attRows.results ?? []).length !== attIds.length) {
+        return c.json(
+          { error: 'FORBIDDEN_ATTACHMENT', message: 'One or more attachments do not belong to this business draft' },
+          403,
+        );
+      }
 
       for (const a of attRows.results ?? []) {
         const bytes = await getBlob(c.env, a.blob_key, a.storage_mode);
         if (bytes) {
           attachments.push({ filename: a.filename, mimeType: a.mime_type, bytes });
+          verifiedAttIds.push(a.id);
         }
       }
     }
@@ -1833,6 +2028,7 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       if (!threadId) {
         const resolved = await resolveOrCreateThreadD1(c.env.DB, {
           businessId: req.businessId,
+          businessDomain: biz.domain,
           subject,
           inReplyTo: inReplyTo ?? null,
           references,
@@ -1884,17 +2080,17 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
           snippet,
           text,
           html,
-          attIds.length > 0 ? 1 : 0,
+          verifiedAttIds.length > 0 ? 1 : 0,
           resolveStorageMode(c.env),
           sentAt,
         )
         .run();
 
-      if (attIds.length > 0) {
+      if (verifiedAttIds.length > 0) {
         await c.env.DB.batch(
-          attIds.map((aid) =>
+          verifiedAttIds.map((aid) =>
             c.env.DB.prepare(
-              `UPDATE attachments SET message_id = ?, draft_id = NULL WHERE id = ?`,
+              `UPDATE attachments SET message_id = ?, draft_id = NULL WHERE id = ? AND message_id IS NULL`,
             ).bind(messageId, aid),
           ),
         );
@@ -1959,7 +2155,9 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
   });
 
   app.post('/api/labels', async (c) => {
-    const parsed = createLabelSchema.safeParse(await c.req.json());
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = createLabelSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
@@ -1984,7 +2182,9 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       .first<{ id: string; name: string; color: string }>();
     if (!existing) return c.json({ error: 'NOT_FOUND' }, 404);
 
-    const parsed = updateLabelSchema.safeParse(await c.req.json());
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = updateLabelSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
@@ -2002,7 +2202,7 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
   });
 
   app.get('/api/contacts', async (c) => {
-    const q = c.req.query('q')?.trim().toLowerCase() || '';
+    const q = (c.req.query('q')?.trim().toLowerCase() || '').slice(0, 120);
     const businessId = c.req.query('businessId')?.trim() || '';
     const where: string[] = [];
     const params: unknown[] = [];
@@ -2012,8 +2212,9 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       params.push(businessId);
     }
     if (q) {
-      where.push('(LOWER(email) LIKE ? OR LOWER(name) LIKE ?)');
-      params.push(`%${q}%`, `%${q}%`);
+      where.push("(LOWER(email) LIKE ? ESCAPE '\\' OR LOWER(name) LIKE ? ESCAPE '\\')");
+      const pat = `%${escapeLikePattern(q)}%`;
+      params.push(pat, pat);
     }
     const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
     const res = await c.env.DB.prepare(

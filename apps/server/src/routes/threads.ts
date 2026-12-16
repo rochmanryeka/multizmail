@@ -1,6 +1,9 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { Hono } from 'hono';
 import {
   bulkThreadRequestSchema,
+  escapeLikePattern,
   parseSearchQuery,
   type AttachmentDTO,
   type AuthResults,
@@ -14,6 +17,19 @@ import {
 } from '@multibiz/shared';
 import type { DbClient } from '../db/client.js';
 import { recalculateThreadStats } from '../sync/thread-resolver.js';
+
+function safeUnlinkInside(baseDir: string | undefined, relPath: string | null): void {
+  if (!baseDir || !relPath) return;
+  const resolvedBase = path.resolve(baseDir);
+  const absPath = path.resolve(baseDir, relPath);
+  if (absPath.startsWith(resolvedBase + path.sep)) {
+    try {
+      fs.rmSync(absPath, { force: true });
+    } catch {
+      // ignore missing/locked file
+    }
+  }
+}
 
 function safeJsonParse<T>(raw: string, fallback: T): T {
   try {
@@ -32,14 +48,14 @@ function escapeFtsTerm(term: string): string {
   return tokens.map((t) => `"${t}"`).join(' ');
 }
 
-export function createThreadRoutes(db: DbClient): Hono {
+export function createThreadRoutes(db: DbClient, dataDir?: string): Hono {
   const app = new Hono();
 
   app.get('/threads', (c) => {
     const businessId = c.req.query('businessId')?.trim() || '';
     const folderParam = c.req.query('folder')?.trim().toLowerCase() || 'inbox';
     const labelId = c.req.query('labelId')?.trim() || '';
-    const q = c.req.query('q')?.trim() || '';
+    const q = (c.req.query('q')?.trim() || '').slice(0, 300);
     const cursor = c.req.query('cursor')?.trim() || '';
     const rawLimit = Number(c.req.query('limit') ?? '50');
     const limit = Number.isFinite(rawLimit)
@@ -97,25 +113,27 @@ export function createThreadRoutes(db: DbClient): Hono {
       where.push('t.is_starred = 1');
     }
 
-    for (const bizFilter of parsedQ.biz) {
-      where.push('(LOWER(b.slug) LIKE ? OR LOWER(b.domain) LIKE ? OR LOWER(b.name) LIKE ?)');
-      const pat = `%${bizFilter}%`;
+    for (const bizFilter of parsedQ.biz.slice(0, 5)) {
+      where.push(
+        "(LOWER(b.slug) LIKE ? ESCAPE '\\' OR LOWER(b.domain) LIKE ? ESCAPE '\\' OR LOWER(b.name) LIKE ? ESCAPE '\\')",
+      );
+      const pat = `%${escapeLikePattern(bizFilter)}%`;
       params.push(pat, pat, pat);
     }
 
-    for (const fromFilter of parsedQ.from) {
+    for (const fromFilter of parsedQ.from.slice(0, 5)) {
       where.push(
-        `EXISTS (SELECT 1 FROM messages mf WHERE mf.thread_id = t.id AND (LOWER(mf.from_address) LIKE ? OR LOWER(mf.from_name) LIKE ?))`,
+        `EXISTS (SELECT 1 FROM messages mf WHERE mf.thread_id = t.id AND (LOWER(mf.from_address) LIKE ? ESCAPE '\\' OR LOWER(mf.from_name) LIKE ? ESCAPE '\\'))`,
       );
-      const pat = `%${fromFilter}%`;
+      const pat = `%${escapeLikePattern(fromFilter)}%`;
       params.push(pat, pat);
     }
 
-    for (const toFilter of parsedQ.to) {
+    for (const toFilter of parsedQ.to.slice(0, 5)) {
       where.push(
-        `EXISTS (SELECT 1 FROM messages mt WHERE mt.thread_id = t.id AND LOWER(mt.to_json) LIKE ?)`,
+        `EXISTS (SELECT 1 FROM messages mt WHERE mt.thread_id = t.id AND LOWER(mt.to_json) LIKE ? ESCAPE '\\')`,
       );
-      params.push(`%${toFilter}%`);
+      params.push(`%${escapeLikePattern(toFilter)}%`);
     }
 
     if (parsedQ.freeText) {
@@ -123,9 +141,9 @@ export function createThreadRoutes(db: DbClient): Hono {
       if (ftsMatch) {
         where.push(
           `(t.id IN (SELECT thread_id FROM messages_fts WHERE messages_fts MATCH ?)
-            OR EXISTS (SELECT 1 FROM attachments a JOIN messages ma ON ma.id = a.message_id WHERE ma.thread_id = t.id AND LOWER(a.filename) LIKE ?))`,
+            OR EXISTS (SELECT 1 FROM attachments a JOIN messages ma ON ma.id = a.message_id WHERE ma.thread_id = t.id AND LOWER(a.filename) LIKE ? ESCAPE '\\'))`,
         );
-        params.push(ftsMatch, `%${parsedQ.freeText.toLowerCase()}%`);
+        params.push(ftsMatch, `%${escapeLikePattern(parsedQ.freeText.toLowerCase())}%`);
       }
     }
 
@@ -440,9 +458,24 @@ export function createThreadRoutes(db: DbClient): Hono {
              WHERE id IN (${placeholders})`,
           ).run(action, ...threadIds);
           break;
-        case 'delete_forever':
+        case 'delete_forever': {
+          const filesToDelete: string[] = [];
+          const emlRows = db
+            .prepare(
+              `SELECT raw_eml_path FROM messages WHERE thread_id IN (${placeholders}) AND raw_eml_path IS NOT NULL`,
+            )
+            .all(...threadIds) as Array<{ raw_eml_path: string }>;
+          const attRows = db
+            .prepare(
+              `SELECT a.storage_path FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.thread_id IN (${placeholders})`,
+            )
+            .all(...threadIds) as Array<{ storage_path: string }>;
+          for (const r of emlRows) filesToDelete.push(r.raw_eml_path);
+          for (const a of attRows) filesToDelete.push(a.storage_path);
           db.prepare(`DELETE FROM threads WHERE id IN (${placeholders})`).run(...threadIds);
+          for (const rel of filesToDelete) safeUnlinkInside(dataDir, rel);
           break;
+        }
         case 'add_label':
           if (labelId) {
             const stmt = db.prepare(

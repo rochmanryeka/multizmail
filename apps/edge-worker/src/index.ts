@@ -7,6 +7,8 @@ import type {
 import { verifyBearerAuth } from './auth.js';
 import {
   insertRawChunksD1,
+  MAX_D1_ONLY_BYTES,
+  MAX_R2_BYTES,
   purgeRawEmail,
   readRawEmail,
   resolveStorageMode,
@@ -56,8 +58,19 @@ export async function handleEmail(
   ctx: Pick<ExecutionContext, 'waitUntil'>,
   fetchImpl: typeof fetch = fetch,
 ): Promise<void> {
+  const mode = resolveStorageMode(env);
+  const maxBytes = mode === 'r2' ? MAX_R2_BYTES : MAX_D1_ONLY_BYTES;
+  if (typeof message.rawSize === 'number' && message.rawSize > maxBytes) {
+    message.setReject(`Message exceeds maximum allowed size (${Math.floor(maxBytes / (1024 * 1024))} MB)`);
+    return;
+  }
+
   const rawBuffer = await new Response(message.raw).arrayBuffer();
   const rawBytes = new Uint8Array(rawBuffer);
+  if (rawBytes.byteLength > maxBytes) {
+    message.setReject(`Message exceeds maximum allowed size (${Math.floor(maxBytes / (1024 * 1024))} MB)`);
+    return;
+  }
 
   const edgeId = crypto.randomUUID();
   const recipientDomain = extractDomain(message.to);
@@ -176,7 +189,7 @@ export async function handleFetch(request: Request, env: Env): Promise<Response>
       return jsonResponse({ error: 'INVALID_JSON' }, 400);
     }
 
-    if (!body || !Array.isArray(body.edgeIds)) {
+    if (!body || !Array.isArray(body.edgeIds) || body.edgeIds.length > 100) {
       return jsonResponse({ error: 'INVALID_PAYLOAD' }, 400);
     }
 

@@ -431,6 +431,7 @@ export function FloatingComposer(props: FloatingComposerProps) {
               {/* To recipient chips */}
               <RecipientField
                 label="To"
+                businessId={businessId}
                 recipients={toList}
                 onChange={setToList}
                 draftText={toDraft}
@@ -473,6 +474,7 @@ export function FloatingComposer(props: FloatingComposerProps) {
               {showCc && (
                 <RecipientField
                   label="Cc"
+                  businessId={businessId}
                   recipients={ccList}
                   onChange={setCcList}
                   draftText={ccDraft}
@@ -485,6 +487,7 @@ export function FloatingComposer(props: FloatingComposerProps) {
               {showBcc && (
                 <RecipientField
                   label="Bcc"
+                  businessId={businessId}
                   recipients={bccList}
                   onChange={setBccList}
                   draftText={bccDraft}

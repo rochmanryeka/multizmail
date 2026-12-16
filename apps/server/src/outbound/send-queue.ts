@@ -22,6 +22,12 @@ export interface SendQueueOptions {
   undoWindowMs?: number;
 }
 
+function isPathInsideBase(baseDir: string, targetPath: string): boolean {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(targetPath);
+  return resolvedTarget === resolvedBase || resolvedTarget.startsWith(resolvedBase + path.sep);
+}
+
 export class OutboundSendQueue {
   private readonly db: DbClient;
   private readonly dataDir: string;
@@ -256,7 +262,7 @@ export class OutboundSendQueue {
       throw new Error('Identity not found');
     }
 
-    // Resolve threading headers if replying to a specific message
+    // Resolve threading headers strictly within the same business
     let inReplyTo: string | null = null;
     let references: string[] = [];
 
@@ -264,9 +270,9 @@ export class OutboundSendQueue {
       const parent = this.db
         .prepare(
           `SELECT rfc_message_id, references_json, thread_id
-           FROM messages WHERE id = ?`,
+           FROM messages WHERE id = ? AND business_id = ?`,
         )
-        .get(req.replyToMessageId) as
+        .get(req.replyToMessageId, req.businessId) as
         | { rfc_message_id: string | null; references_json: string; thread_id: string }
         | undefined;
 
@@ -283,26 +289,43 @@ export class OutboundSendQueue {
       }
     }
 
-    // Load attachments from draft / attachmentIds
+    // Load attachments strictly from unattached drafts belonging to this business (prevents IDOR & path traversal)
     const attachmentIds = req.attachmentIds ?? [];
     const attachmentInputs: OutboundAttachmentInput[] = [];
     if (attachmentIds.length > 0) {
       const placeholders = attachmentIds.map(() => '?').join(',');
-      const attRows = this.db
-        .prepare(
-          `SELECT id, filename, mime_type, storage_path
-           FROM attachments WHERE id IN (${placeholders})`,
-        )
-        .all(...attachmentIds) as Array<{
+      const attRows = (
+        req.draftId
+          ? this.db
+              .prepare(
+                `SELECT a.id, a.filename, a.mime_type, a.storage_path
+                 FROM attachments a
+                 JOIN drafts d ON d.id = a.draft_id
+                 WHERE a.message_id IS NULL AND a.draft_id = ? AND d.business_id = ? AND a.id IN (${placeholders})`,
+              )
+              .all(req.draftId, req.businessId, ...attachmentIds)
+          : this.db
+              .prepare(
+                `SELECT a.id, a.filename, a.mime_type, a.storage_path
+                 FROM attachments a
+                 JOIN drafts d ON d.id = a.draft_id
+                 WHERE a.message_id IS NULL AND d.business_id = ? AND a.id IN (${placeholders})`,
+              )
+              .all(req.businessId, ...attachmentIds)
+      ) as Array<{
         id: string;
         filename: string;
         mime_type: string;
         storage_path: string;
       }>;
 
+      if (attRows.length !== attachmentIds.length) {
+        throw new Error('One or more attachments do not belong to this business draft');
+      }
+
       for (const a of attRows) {
         const absPath = path.resolve(this.dataDir, a.storage_path);
-        if (fs.existsSync(absPath)) {
+        if (isPathInsideBase(this.dataDir, absPath) && fs.existsSync(absPath)) {
           attachmentInputs.push({
             id: a.id,
             filename: a.filename,
@@ -358,6 +381,7 @@ export class OutboundSendQueue {
       if (!threadId) {
         const resolved = resolveOrCreateThread(this.db, {
           businessId: req.businessId,
+          businessDomain: biz.domain,
           subject: built.subject,
           inReplyTo: built.inReplyTo ?? null,
           references: built.references,
@@ -414,10 +438,10 @@ export class OutboundSendQueue {
           built.sentAt,
         );
 
-      // Re-associate draft attachments to the sent message
+      // Re-associate verified draft attachments to the sent message
       if (attachmentInputs.length > 0) {
         const updateAtt = this.db.prepare(
-          `UPDATE attachments SET message_id = ?, draft_id = NULL WHERE id = ?`,
+          `UPDATE attachments SET message_id = ?, draft_id = NULL WHERE id = ? AND message_id IS NULL`,
         );
         for (const att of attachmentInputs) {
           updateAtt.run(messageId, att.id);

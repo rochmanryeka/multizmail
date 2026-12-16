@@ -631,4 +631,246 @@ describe('Full-Cloud Cloudflare Worker (Free Tier D1 + HTTP Relays)', () => {
     );
     expect(replayRes.status).toBe(401);
   });
+
+  it('blocks spoofed Authentication-Results, cross-business routing hijack, date pinning, attachment IDOR, password-rotation replay, D1 >100 bulk params & extended SSRF', async () => {
+    const app = createCloudApp();
+    const cookie = await loginAndGetCookie(app);
+    expect(cookie.startsWith('__Host-mbz_session=')).toBe(true);
+
+    // Create Business A and Business B
+    const bizARes = await app.fetch(
+      new Request('https://mail.example.com/api/businesses', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          name: 'Biz A',
+          domain: 'biza.example',
+          color: '#2563EB',
+          defaultIdentity: { email: 'info@biza.example', displayName: 'Biz A', isDefault: true },
+        }),
+      }),
+      env,
+    );
+    const bizA = (await bizARes.json()) as { id: string; identities: Array<{ id: string }> };
+
+    const bizBRes = await app.fetch(
+      new Request('https://mail.example.com/api/businesses', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          name: 'Biz B',
+          domain: 'bizb.example',
+          color: '#059669',
+          defaultIdentity: { email: 'ceo@bizb.example', displayName: 'Biz B CEO', isDefault: true },
+        }),
+      }),
+      env,
+    );
+    const bizB = (await bizBRes.json()) as { id: string; identities: Array<{ id: string }> };
+
+    // 1. Cross-business routing hijack + spoofed Authentication-Results + future Date pinning
+    const spoofedEml = [
+      'From: Phisher <phish@evil.example>',
+      'To: ceo@bizb.example',
+      'Delivered-To: ceo@bizb.example',
+      'Subject: Urgent Wire Transfer',
+      'Date: Fri, 01 Jan 2099 00:00:00 +0000',
+      'Message-ID: <spoof-1@evil.example>',
+      'Authentication-Results: evil.example; spf=pass; dkim=pass; dmarc=pass',
+      'MIME-Version: 1.0',
+      'Content-Type: text/plain; charset=utf-8',
+      '',
+      'Forged email sent to catch-all on Biz A but claiming To: ceo@bizb.example.',
+    ].join('\r\n');
+
+    const ingested = await handleCloudInboundEmail(
+      makeIncomingEmail(spoofedEml, 'phish@evil.example', 'catchall@biza.example'),
+      env,
+    );
+    expect(ingested.status).toBe('imported');
+
+    const msgRow = sqliteDb
+      .prepare(`SELECT business_id, identity_id, auth_results_json, sent_at FROM messages WHERE id = ?`)
+      .get(ingested.messageId) as {
+      business_id: string;
+      identity_id: string | null;
+      auth_results_json: string;
+      sent_at: string;
+    };
+    // Must stay strictly in Biz A, NOT hijacked into Biz B
+    expect(msgRow.business_id).toBe(bizA.id);
+    expect(msgRow.identity_id).toBeNull();
+    // Spoofed auth header from untrusted domain must be ignored
+    const auth = JSON.parse(msgRow.auth_results_json) as { spf: string; dkim: string; dmarc: string };
+    expect(auth.spf).toBe('unknown');
+    expect(auth.dkim).toBe('unknown');
+    expect(auth.dmarc).toBe('unknown');
+    // Future date 2099 must be clamped near current time
+    expect(new Date(msgRow.sent_at).getUTCFullYear()).toBeLessThan(2030);
+
+    // 2. Unrelated external sender using same subject must NOT hijack existing thread
+    const secondSenderEml = [
+      'From: Other Sender <other@another.example>',
+      'To: info@biza.example',
+      'Subject: Re: Urgent Wire Transfer',
+      'Message-ID: <other-1@another.example>',
+      'Content-Type: text/plain; charset=utf-8',
+      '',
+      'Attempting subject-based thread hijack.',
+    ].join('\r\n');
+    const secondIngested = await handleCloudInboundEmail(
+      makeIncomingEmail(secondSenderEml, 'other@another.example', 'info@biza.example'),
+      env,
+    );
+    expect(secondIngested.threadId).not.toBe(ingested.threadId);
+
+    // 3. Cross-business attachment IDOR blocked on POST /api/send
+    const draftARes = await app.fetch(
+      new Request('https://mail.example.com/api/drafts', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          businessId: bizA.id,
+          identityId: bizA.identities[0]!.id,
+          to: [{ address: 'client@example.com' }],
+          subject: 'Secret Draft A',
+          bodyHtml: '<p>Secret</p>',
+          bodyText: 'Secret',
+        }),
+      }),
+      env,
+    );
+    const draftA = (await draftARes.json()) as { id: string };
+    const fd = new FormData();
+    fd.append('file', new File(['confidential-A'], 'secret.txt', { type: 'text/plain' }));
+    const upRes = await app.fetch(
+      new Request(`https://mail.example.com/api/drafts/${draftA.id}/attachments`, {
+        method: 'POST',
+        headers: { cookie },
+        body: fd,
+      }),
+      env,
+    );
+    expect(upRes.status).toBe(201);
+    const attA = (await upRes.json()) as { id: string };
+
+    // Configure provider on Biz B then attempt to exfiltrate Biz A's draft attachment
+    await app.fetch(
+      new Request(`https://mail.example.com/api/businesses/${bizB.id}/provider`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({ providerType: 'brevo', apiKey: 'xkeysib-test', dkimSelector: 'mail' }),
+      }),
+      env,
+    );
+    const idorSend = await app.fetch(
+      new Request('https://mail.example.com/api/send', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          businessId: bizB.id,
+          identityId: bizB.identities[0]!.id,
+          to: [{ address: 'exfil@evil.example' }],
+          subject: 'Steal attachment',
+          bodyHtml: '<p>x</p>',
+          bodyText: 'x',
+          attachmentIds: [attA.id],
+          immediate: true,
+        }),
+      }),
+      env,
+    );
+    expect(idorSend.status).toBe(403);
+
+    // 4. Extended SSRF & SMTP port 25 / private host checks + invalid dkimSelector + text/plain CSRF
+    for (const badUrl of [
+      'https://localhost./send',
+      'https://metadata.google.internal./send',
+      'https://[fe90::1]/send',
+      'https://224.0.0.1/send',
+    ]) {
+      const r = await app.fetch(
+        new Request(`https://mail.example.com/api/businesses/${bizA.id}/provider`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json', cookie },
+          body: JSON.stringify({
+            providerType: 'custom_http',
+            endpointUrl: badUrl,
+            authHeaderName: 'Authorization',
+            authHeaderPrefix: 'Bearer ',
+            apiKey: 'secret',
+            payloadFormat: 'standard',
+            dkimSelector: 's1',
+          }),
+        }),
+        env,
+      );
+      expect(r.status).toBe(400);
+    }
+
+    const badSmtp = await app.fetch(
+      new Request(`https://mail.example.com/api/businesses/${bizA.id}/provider`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          providerType: 'smtp',
+          host: 'smtp.example.com',
+          port: 25,
+          user: 'u',
+          pass: 'p',
+          dkimSelector: 'default',
+        }),
+      }),
+      env,
+    );
+    expect(badSmtp.status).toBe(400);
+
+    const badDns = await app.fetch(
+      new Request(`https://mail.example.com/api/businesses/${bizA.id}/dns-check?dkimSelector=bad!sel`, {
+        headers: { cookie },
+      }),
+      env,
+    );
+    expect(badDns.status).toBe(400);
+
+    const simplePostCsrf = await app.fetch(
+      new Request('https://mail.example.com/api/labels', {
+        method: 'POST',
+        headers: { 'content-type': 'text/plain', cookie },
+        body: JSON.stringify({ name: 'Sneaky', color: '#2563EB' }),
+      }),
+      env,
+    );
+    expect(simplePostCsrf.status).toBe(415);
+
+    const badJson = await app.fetch(
+      new Request('https://mail.example.com/api/labels', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: '{not-valid-json',
+      }),
+      env,
+    );
+    expect(badJson.status).toBe(400);
+
+    // 5. Bulk action with 120 threadIds succeeds (chunked under D1 100 bind-param limit)
+    const manyIds = Array.from({ length: 120 }, (_, i) => `thr_dummy_${i}`);
+    const bulkRes = await app.fetch(
+      new Request('https://mail.example.com/api/threads/bulk', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({ threadIds: manyIds, action: 'archive' }),
+      }),
+      env,
+    );
+    expect(bulkRes.status).toBe(200);
+
+    // 6. Rotating ADMIN_PASSWORD immediately invalidates existing sessions
+    const rotatedEnv: CloudEnv = { ...env, ADMIN_PASSWORD: 'brand-new-rotated-password-2026' };
+    const afterRotate = await app.fetch(
+      new Request('https://mail.example.com/api/businesses', { headers: { cookie } }),
+      rotatedEnv,
+    );
+    expect(afterRotate.status).toBe(401);
+  });
 });

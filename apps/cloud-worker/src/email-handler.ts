@@ -1,6 +1,6 @@
 import PostalMime from 'postal-mime';
 import type { AuthResults, AuthVerdict, EmailAddress } from '@multibiz/shared';
-import { putBlob } from './blobs.js';
+import { deleteBlob, putBlob } from './blobs.js';
 import {
   cleanMessageId,
   recalculateThreadStatsD1,
@@ -22,17 +22,52 @@ const VALID_VERDICTS = new Set<AuthVerdict>([
   'unknown',
 ]);
 
-export function parseAuthenticationResults(rawHeader: string | undefined): AuthResults {
+function isTrustedAuthServId(authServId: string): boolean {
+  const id = authServId.trim().toLowerCase().replace(/\.$/, '');
+  return (
+    id === 'mx.cloudflare.net' ||
+    id === 'cloudflare.net' ||
+    id.endsWith('.mx.cloudflare.net') ||
+    id.endsWith('.cloudflare.net') ||
+    id === 'cloudflare'
+  );
+}
+
+/**
+ * Parses RFC 8601 Authentication-Results strictly from trusted Cloudflare MTA headers
+ * and strips parenthesized comments so senders cannot forge SPF/DKIM/DMARC verdicts.
+ */
+export function parseAuthenticationResults(
+  rawHeader: string | string[] | undefined,
+): AuthResults {
+  const candidates = Array.isArray(rawHeader)
+    ? rawHeader
+    : rawHeader
+      ? [rawHeader]
+      : [];
+
+  const trustedHeader = candidates.find((hdr) => {
+    const semiIdx = hdr.indexOf(';');
+    if (semiIdx <= 0) return false;
+    const authServId = hdr.slice(0, semiIdx).replace(/\([^)]*\)/g, '').trim();
+    return isTrustedAuthServId(authServId);
+  });
+
   const result: AuthResults = {
     spf: 'unknown',
     dkim: 'unknown',
     dmarc: 'unknown',
-    rawHeader,
+    rawHeader: trustedHeader,
   };
-  if (!rawHeader) return result;
+  if (!trustedHeader) return result;
+
+  // Strip RFC 5322 comments and inspect clauses after authserv-id
+  const withoutComments = trustedHeader
+    .slice(trustedHeader.indexOf(';') + 1)
+    .replace(/\([^)]*\)/g, ' ');
 
   const extract = (key: 'spf' | 'dkim' | 'dmarc'): AuthVerdict => {
-    const match = new RegExp(`\\b${key}=([a-zA-Z]+)`, 'i').exec(rawHeader);
+    const match = new RegExp(`(?:^|[;\\s])${key}\\s*=\\s*([a-zA-Z]+)`, 'i').exec(withoutComments);
     const val = match?.[1]?.toLowerCase() as AuthVerdict | undefined;
     return val && VALID_VERDICTS.has(val) ? val : 'unknown';
   };
@@ -93,6 +128,17 @@ function parseReferencesHeader(val: string | undefined): string[] {
 
 // Guard Worker memory and D1 free-tier quota against abusive oversized inbound emails
 const MAX_INBOUND_EMAIL_BYTES = 20 * 1024 * 1024; // 20 MB hard cap
+const MAX_INBOUND_ATTACHMENTS = 30;
+const MAX_BODY_TEXT_CHARS = 500_000;
+const MAX_BODY_HTML_CHARS = 1_000_000;
+const MAX_HEADERS_JSON_CHARS = 64_000;
+const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
+
+function extractEmailAddressOnly(raw: string): string {
+  const cleaned = raw.trim().toLowerCase();
+  const angle = /<([^>]+)>/.exec(cleaned);
+  return (angle?.[1] ?? cleaned).trim();
+}
 
 /**
  * Full-cloud Cloudflare Email Routing handler:
@@ -143,46 +189,58 @@ export async function handleCloudInboundEmail(
     'unknown@unknown.local';
   const fromName = parsed.from?.name?.trim() || '';
 
-  // Match business & identity from envelope_to, Delivered-To, To, Cc
-  const candidateRecipients: string[] = [message.to.trim().toLowerCase()];
-  const deliveredTo = getHeader('delivered-to');
-  if (deliveredTo) candidateRecipients.push(deliveredTo.trim().toLowerCase());
-  for (const r of toList) candidateRecipients.push(r.address);
-  for (const r of ccList) candidateRecipients.push(r.address);
-
+  // Strict multi-business isolation: resolve the owning business strictly from the
+  // SMTP envelope recipient (`message.to`), NEVER allowing untrusted To/Cc/Delivered-To
+  // headers to route an email into a different business.
+  const envelopeRecipient = extractEmailAddressOnly(message.to);
   let businessRow: { id: string; slug: string; domain: string } | null = null;
   let identityId: string | null = null;
 
-  for (const addr of candidateRecipients) {
-    const hit = await env.DB.prepare(
+  if (envelopeRecipient) {
+    const exactHit = await env.DB.prepare(
       `SELECT i.id AS identity_id, b.id AS business_id, b.slug, b.domain
        FROM identities i
        JOIN businesses b ON b.id = i.business_id
        WHERE LOWER(i.email) = ?
        LIMIT 1`,
     )
-      .bind(addr)
+      .bind(envelopeRecipient)
       .first<{ identity_id: string; business_id: string; slug: string; domain: string }>();
 
-    if (hit) {
-      identityId = hit.identity_id;
-      businessRow = { id: hit.business_id, slug: hit.slug, domain: hit.domain };
-      break;
-    }
-  }
+    if (exactHit) {
+      identityId = exactHit.identity_id;
+      businessRow = { id: exactHit.business_id, slug: exactHit.slug, domain: exactHit.domain };
+    } else {
+      const envDomain = extractDomain(envelopeRecipient);
+      if (envDomain) {
+        const bizHit = await env.DB.prepare(
+          `SELECT id, slug, domain FROM businesses WHERE LOWER(domain) = ? LIMIT 1`,
+        )
+          .bind(envDomain)
+          .first<{ id: string; slug: string; domain: string }>();
 
-  if (!businessRow) {
-    for (const addr of candidateRecipients) {
-      const dom = extractDomain(addr);
-      if (!dom) continue;
-      const bizHit = await env.DB.prepare(
-        `SELECT id, slug, domain FROM businesses WHERE LOWER(domain) = ? LIMIT 1`,
-      )
-        .bind(dom)
-        .first<{ id: string; slug: string; domain: string }>();
-      if (bizHit) {
-        businessRow = bizHit;
-        break;
+        if (bizHit) {
+          businessRow = bizHit;
+          // Optionally match an alias identity ONLY within this same owning business
+          const headerRecipients: string[] = [];
+          const deliveredTo = getHeader('delivered-to');
+          if (deliveredTo) headerRecipients.push(extractEmailAddressOnly(deliveredTo));
+          for (const r of toList) headerRecipients.push(r.address);
+          for (const r of ccList) headerRecipients.push(r.address);
+
+          for (const addr of headerRecipients) {
+            if (!addr) continue;
+            const idHit = await env.DB.prepare(
+              `SELECT id FROM identities WHERE business_id = ? AND LOWER(email) = ? LIMIT 1`,
+            )
+              .bind(bizHit.id, addr)
+              .first<{ id: string }>();
+            if (idHit) {
+              identityId = idHit.id;
+              break;
+            }
+          }
+        }
       }
     }
   }
@@ -215,46 +273,64 @@ export async function handleCloudInboundEmail(
   }
 
   const messageId = `msg_${crypto.randomUUID()}`;
-  const sentDate = parsed.date ? new Date(parsed.date) : new Date();
-  const validSentAt = Number.isNaN(sentDate.getTime())
-    ? new Date().toISOString()
-    : sentDate.toISOString();
+  const nowMs = Date.now();
+  const parsedDate = parsed.date ? new Date(parsed.date) : null;
+  // Clamp future Date headers to prevent inbox pinning attacks
+  const validSentAt =
+    parsedDate && !Number.isNaN(parsedDate.getTime()) && parsedDate.getTime() <= nowMs + MAX_FUTURE_SKEW_MS
+      ? parsedDate.toISOString()
+      : new Date(nowMs).toISOString();
+
+  // Track blobs written so we can clean up on DB failure (prevent orphaned D1/R2 blobs)
+  const writtenBlobs: Array<{ key: string; mode: 'r2' | 'd1_only' }> = [];
 
   // Store raw .eml in R2 or D1 chunked blobs (skip gracefully if d1_only and >5MB so text still lands)
   let rawBlobKey: string | null = `raw/${businessRow.slug}/${messageId}.eml`;
   let rawStorageMode: 'r2' | 'd1_only' = 'd1_only';
   try {
     rawStorageMode = await putBlob(env, rawBlobKey, rawBytes, 'message/rfc822');
+    writtenBlobs.push({ key: rawBlobKey, mode: rawStorageMode });
   } catch {
     rawBlobKey = null;
   }
 
-  const subject = parsed.subject?.trim() || message.headers.get('subject')?.trim() || '(No Subject)';
-  const bodyText = parsed.text ?? '';
-  const bodyHtml = parsed.html ?? '';
+  const subject = (
+    parsed.subject?.trim() ||
+    message.headers.get('subject')?.trim() ||
+    '(No Subject)'
+  ).slice(0, 998);
+  const bodyText = (parsed.text ?? '').slice(0, MAX_BODY_TEXT_CHARS);
+  const bodyHtml = (parsed.html ?? '').slice(0, MAX_BODY_HTML_CHARS);
   const snippet = makeSnippet(bodyText, bodyHtml);
   const inReplyTo = cleanMessageId(parsed.inReplyTo ?? getHeader('in-reply-to'));
-  const references = parseReferencesHeader(parsed.references ?? getHeader('references'));
-  const authResults = parseAuthenticationResults(
-    getHeader('authentication-results') ?? message.headers.get('authentication-results') ?? undefined,
-  );
+  const references = parseReferencesHeader(parsed.references ?? getHeader('references')).slice(-25);
+
+  const authHeaderCandidates: string[] = [];
+  const edgeAuthHdr = message.headers.get('authentication-results');
+  if (edgeAuthHdr) authHeaderCandidates.push(edgeAuthHdr);
+  const parsedAuthHdr = headersMap['authentication-results'];
+  if (Array.isArray(parsedAuthHdr)) authHeaderCandidates.push(...parsedAuthHdr);
+  else if (typeof parsedAuthHdr === 'string') authHeaderCandidates.push(parsedAuthHdr);
+  const authResults = parseAuthenticationResults(authHeaderCandidates);
+
+  let headersJsonStr = JSON.stringify(headersMap);
+  if (headersJsonStr.length > MAX_HEADERS_JSON_CHARS) {
+    headersJsonStr = JSON.stringify({ _truncated: true, from: fromAddress, subject });
+  }
 
   const { threadId } = await resolveOrCreateThreadD1(env.DB, {
     businessId: businessRow.id,
+    businessDomain: businessRow.domain,
     subject,
     inReplyTo,
     references,
-    participantAddresses: [
-      fromAddress,
-      ...toList.map((t) => t.address),
-      ...ccList.map((c) => c.address),
-    ],
+    participantAddresses: [fromAddress],
     direction: 'inbound',
     sentAt: validSentAt,
     snippet,
   });
 
-  // Persist attachments to D1/R2 blobs
+  // Persist attachments to D1/R2 blobs (capped to prevent subrequest/quota exhaustion)
   const savedAttachments: Array<{
     id: string;
     filename: string;
@@ -266,7 +342,7 @@ export async function handleCloudInboundEmail(
     storageMode: 'r2' | 'd1_only';
   }> = [];
 
-  for (const att of parsed.attachments ?? []) {
+  for (const att of (parsed.attachments ?? []).slice(0, MAX_INBOUND_ATTACHMENTS)) {
     const attId = `att_${crypto.randomUUID()}`;
     const safeName = sanitizeFilename(att.filename);
     const bytes =
@@ -284,6 +360,7 @@ export async function handleCloudInboundEmail(
         bytes,
         att.mimeType || 'application/octet-stream',
       );
+      writtenBlobs.push({ key: blobKey, mode: storageMode });
       const cleanCid = att.contentId ? att.contentId.replace(/^<|>$/g, '').trim() : null;
       savedAttachments.push({
         id: attId,
@@ -300,49 +377,56 @@ export async function handleCloudInboundEmail(
     }
   }
 
-  await env.DB.prepare(
-    `INSERT INTO messages (
-      id, thread_id, business_id, identity_id, direction,
-      rfc_message_id, in_reply_to, references_json,
-      from_name, from_address, to_json, cc_json, bcc_json, reply_to_json,
-      subject, snippet, body_text, body_html,
-      has_attachments, is_read, is_starred,
-      auth_results_json, headers_json, raw_blob_key, storage_mode, sent_at
-    ) VALUES (
-      ?, ?, ?, ?, 'inbound',
-      ?, ?, ?,
-      ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?,
-      ?, 0, 0,
-      ?, ?, ?, ?, ?
-    )`,
-  )
-    .bind(
-      messageId,
-      threadId,
-      businessRow.id,
-      identityId,
-      rfcMessageId,
-      inReplyTo,
-      JSON.stringify(references),
-      fromName,
-      fromAddress,
-      JSON.stringify(toList),
-      JSON.stringify(ccList),
-      JSON.stringify(bccList),
-      JSON.stringify(replyToList),
-      subject,
-      snippet,
-      bodyText,
-      bodyHtml,
-      savedAttachments.length > 0 ? 1 : 0,
-      JSON.stringify(authResults),
-      JSON.stringify(headersMap),
-      rawBlobKey,
-      rawStorageMode,
-      validSentAt,
+  try {
+    await env.DB.prepare(
+      `INSERT INTO messages (
+        id, thread_id, business_id, identity_id, direction,
+        rfc_message_id, in_reply_to, references_json,
+        from_name, from_address, to_json, cc_json, bcc_json, reply_to_json,
+        subject, snippet, body_text, body_html,
+        has_attachments, is_read, is_starred,
+        auth_results_json, headers_json, raw_blob_key, storage_mode, sent_at
+      ) VALUES (
+        ?, ?, ?, ?, 'inbound',
+        ?, ?, ?,
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, 0, 0,
+        ?, ?, ?, ?, ?
+      )`,
     )
-    .run();
+      .bind(
+        messageId,
+        threadId,
+        businessRow.id,
+        identityId,
+        rfcMessageId,
+        inReplyTo,
+        JSON.stringify(references),
+        fromName,
+        fromAddress,
+        JSON.stringify(toList),
+        JSON.stringify(ccList),
+        JSON.stringify(bccList),
+        JSON.stringify(replyToList),
+        subject,
+        snippet,
+        bodyText,
+        bodyHtml,
+        savedAttachments.length > 0 ? 1 : 0,
+        JSON.stringify(authResults),
+        headersJsonStr,
+        rawBlobKey,
+        rawStorageMode,
+        validSentAt,
+      )
+      .run();
+  } catch (err) {
+    for (const b of writtenBlobs) {
+      await deleteBlob(env, b.key, b.mode).catch(() => {});
+    }
+    throw err;
+  }
 
   if (savedAttachments.length > 0) {
     await env.DB.batch(

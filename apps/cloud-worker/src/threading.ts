@@ -30,6 +30,7 @@ export async function resolveOrCreateThreadD1(
   db: D1Database,
   input: {
     businessId: string;
+    businessDomain?: string;
     subject: string;
     inReplyTo: string | null;
     references: string[];
@@ -96,11 +97,24 @@ export async function resolveOrCreateThreadD1(
       .bind(input.businessId, normSubj, fourteenDaysAgo)
       .all<{ id: string; participants_json: string }>();
 
-    const incomingSet = new Set(input.participantAddresses.map((a) => a.toLowerCase()));
+    // Only match on external participants (exclude our own business domain) to prevent
+    // an unrelated external sender from hijacking an active thread by guessing its subject.
+    const ownDomain = input.businessDomain?.trim().toLowerCase();
+    const externalIncoming = new Set(
+      input.participantAddresses
+        .map((a) => a.trim().toLowerCase())
+        .filter((a) => a && (!ownDomain || !a.endsWith(`@${ownDomain}`))),
+    );
     for (const candidate of candidates.results ?? []) {
       try {
         const existing = JSON.parse(candidate.participants_json) as EmailAddress[];
-        if (existing.some((p) => incomingSet.has(p.address.toLowerCase()))) {
+        if (
+          externalIncoming.size > 0 &&
+          existing.some((p) => {
+            const addr = p.address.trim().toLowerCase();
+            return (!ownDomain || !addr.endsWith(`@${ownDomain}`)) && externalIncoming.has(addr);
+          })
+        ) {
           await maybeUnarchiveThreadD1(db, candidate.id, input.direction);
           return { threadId: candidate.id, isNew: false };
         }

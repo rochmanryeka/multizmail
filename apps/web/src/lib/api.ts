@@ -229,8 +229,12 @@ export const api = {
     }),
   deleteLabel: (id: string) =>
     request<{ ok: boolean }>(`/api/labels/${id}`, { method: 'DELETE' }),
-  searchContacts: (q: string) =>
-    request<{ items: ContactDTO[] }>(`/api/contacts?q=${encodeURIComponent(q)}`),
+  searchContacts: (q: string, businessId?: string) => {
+    const sp = new URLSearchParams();
+    sp.set('q', q);
+    if (businessId) sp.set('businessId', businessId);
+    return request<{ items: ContactDTO[] }>(`/api/contacts?${sp.toString()}`);
+  },
 
   // Sync & DNS
   getSyncStatus: () => request<SyncStatusDTO>('/api/sync/status'),

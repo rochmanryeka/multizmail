@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +23,7 @@ export interface CreateAppOptions {
   dataDir: string;
   masterKeyHex: string;
   webhookSecret: string;
+  localAuthToken?: string;
   maxOutboundAttachmentMb: number;
   syncManager: SyncManager;
   sseHub: SseHub;
@@ -30,22 +32,107 @@ export interface CreateAppOptions {
   dnsResolver?: DnsResolverLike;
 }
 
+const ALLOWED_LOCAL_ORIGINS = new Set([
+  'http://127.0.0.1:5173',
+  'http://localhost:5173',
+  'http://127.0.0.1:4310',
+  'http://localhost:4310',
+]);
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const LOCAL_SPA_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
+
+function verifyTimingSafeToken(provided: string, expected: string): boolean {
+  const a = crypto.createHash('sha256').update(provided).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
 export function createApp(options: CreateAppOptions): Hono {
   const app = new Hono();
 
-  // Security headers on all API responses
+  // Security headers + CSRF protection (blocks cross-origin simple POST attacks on 127.0.0.1)
   app.use('/api/*', async (c, next) => {
+    const method = c.req.method.toUpperCase();
+    const isWebhook = c.req.path === '/api/webhooks/edge-push';
+
+    if (!isWebhook && MUTATING_METHODS.has(method)) {
+      const requestOrigin = new URL(c.req.url).origin;
+      const originHeader = c.req.header('origin')?.trim();
+      const refererHeader = c.req.header('referer')?.trim();
+      const fetchSite = c.req.header('sec-fetch-site')?.trim().toLowerCase();
+
+      const isAllowedOrigin = (orig: string) =>
+        orig === requestOrigin || ALLOWED_LOCAL_ORIGINS.has(orig);
+
+      if (originHeader && !isAllowedOrigin(originHeader)) {
+        return c.json(
+          { error: 'CSRF_ORIGIN_MISMATCH', message: 'Cross-origin request blocked' },
+          403,
+        );
+      }
+      if (!originHeader && refererHeader) {
+        try {
+          if (!isAllowedOrigin(new URL(refererHeader).origin)) {
+            return c.json(
+              { error: 'CSRF_REFERER_MISMATCH', message: 'Cross-origin referer blocked' },
+              403,
+            );
+          }
+        } catch {
+          return c.json({ error: 'CSRF_REFERER_INVALID', message: 'Invalid referer header' }, 403);
+        }
+      }
+      if (fetchSite === 'cross-site') {
+        return c.json(
+          { error: 'CSRF_CROSS_SITE_BLOCKED', message: 'Cross-site request blocked' },
+          403,
+        );
+      }
+
+      // Block CORS-safelisted simple requests (e.g. text/plain JSON forgery) on JSON routes
+      const isMultipartRoute = c.req.path.endsWith('/attachments');
+      const isBodylessAction =
+        method === 'DELETE' ||
+        c.req.path === '/api/sync/trigger' ||
+        c.req.path.endsWith('/undo') ||
+        c.req.path.endsWith('/provider/test');
+      const ct = (c.req.header('content-type') ?? '').toLowerCase();
+      if (!isMultipartRoute && !isBodylessAction && !ct.includes('application/json')) {
+        return c.json(
+          { error: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must be application/json' },
+          415,
+        );
+      }
+    }
+
+    // Optional Bearer token enforcement when bound to a non-loopback host
+    if (
+      options.localAuthToken &&
+      c.req.path !== '/api/health' &&
+      c.req.path !== '/api/auth/me' &&
+      !isWebhook
+    ) {
+      const authHeader = c.req.header('authorization')?.trim() ?? '';
+      const match = /^Bearer\s+(.+)$/i.exec(authHeader);
+      const token = match?.[1]?.trim() ?? '';
+      if (!token || !verifyTimingSafeToken(token, options.localAuthToken)) {
+        return c.json({ error: 'UNAUTHORIZED', message: 'Valid Bearer token required' }, 401);
+      }
+    }
+
     await next();
     c.header('X-Content-Type-Options', 'nosniff');
     c.header('X-Frame-Options', 'DENY');
     c.header('Referrer-Policy', 'no-referrer');
+    c.header('Cache-Control', 'no-store');
   });
 
   // Allow local Vite dev server
   app.use(
     '/api/*',
     cors({
-      origin: ['http://127.0.0.1:5173', 'http://localhost:5173', 'http://127.0.0.1:4310'],
+      origin: [...ALLOWED_LOCAL_ORIGINS],
       allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       allowHeaders: ['Content-Type', 'Authorization'],
     }),
@@ -71,11 +158,12 @@ export function createApp(options: CreateAppOptions): Hono {
     '/api',
     createBusinessRoutes({
       db: options.db,
+      dataDir: options.dataDir,
       masterKeyHex: options.masterKeyHex,
       outboundRouter: options.outboundRouter,
     }),
   );
-  app.route('/api', createThreadRoutes(options.db));
+  app.route('/api', createThreadRoutes(options.db, options.dataDir));
   app.route(
     '/api',
     createMessageRoutes({
@@ -131,13 +219,18 @@ export function createApp(options: CreateAppOptions): Hono {
 
       if (isSafe && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
         const bytes = fs.readFileSync(candidate);
-        return new Response(bytes, {
-          status: 200,
-          headers: {
-            'content-type': guessMimeType(candidate),
-            'x-content-type-options': 'nosniff',
-          },
-        });
+        const mime = guessMimeType(candidate);
+        const headers: Record<string, string> = {
+          'content-type': mime,
+          'x-content-type-options': 'nosniff',
+          'referrer-policy': 'no-referrer',
+        };
+        if (mime.startsWith('text/html')) {
+          headers['x-frame-options'] = 'DENY';
+          headers['content-security-policy'] = LOCAL_SPA_CSP;
+          headers['permissions-policy'] = 'camera=(), microphone=(), geolocation=(), payment=()';
+        }
+        return new Response(bytes, { status: 200, headers });
       }
 
       if (fs.existsSync(indexHtmlPath)) {
@@ -146,6 +239,10 @@ export function createApp(options: CreateAppOptions): Hono {
           headers: {
             'content-type': 'text/html; charset=utf-8',
             'x-content-type-options': 'nosniff',
+            'x-frame-options': 'DENY',
+            'referrer-policy': 'no-referrer',
+            'permissions-policy': 'camera=(), microphone=(), geolocation=(), payment=()',
+            'content-security-policy': LOCAL_SPA_CSP,
           },
         });
       }

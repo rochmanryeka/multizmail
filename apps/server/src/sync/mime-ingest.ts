@@ -35,19 +35,49 @@ const VALID_VERDICTS = new Set<AuthVerdict>([
   'unknown',
 ]);
 
-export function parseAuthenticationResults(rawHeader: string | undefined): AuthResults {
+function isTrustedAuthServId(authServId: string): boolean {
+  const id = authServId.trim().toLowerCase().replace(/\.$/, '');
+  return (
+    id === 'mx.cloudflare.net' ||
+    id === 'cloudflare.net' ||
+    id.endsWith('.mx.cloudflare.net') ||
+    id.endsWith('.cloudflare.net') ||
+    id === 'cloudflare'
+  );
+}
+
+export function parseAuthenticationResults(
+  rawHeader: string | string[] | undefined,
+): AuthResults {
+  const candidates = Array.isArray(rawHeader)
+    ? rawHeader
+    : rawHeader
+      ? [rawHeader]
+      : [];
+
+  const trustedHeader = candidates.find((hdr) => {
+    const semiIdx = hdr.indexOf(';');
+    if (semiIdx <= 0) return false;
+    const authServId = hdr.slice(0, semiIdx).replace(/\([^)]*\)/g, '').trim();
+    return isTrustedAuthServId(authServId);
+  });
+
   const result: AuthResults = {
     spf: 'unknown',
     dkim: 'unknown',
     dmarc: 'unknown',
-    rawHeader,
+    rawHeader: trustedHeader,
   };
-  if (!rawHeader) {
+  if (!trustedHeader) {
     return result;
   }
 
+  const withoutComments = trustedHeader
+    .slice(trustedHeader.indexOf(';') + 1)
+    .replace(/\([^)]*\)/g, ' ');
+
   const extract = (key: 'spf' | 'dkim' | 'dmarc'): AuthVerdict => {
-    const match = new RegExp(`\\b${key}=([a-zA-Z]+)`, 'i').exec(rawHeader);
+    const match = new RegExp(`(?:^|[;\\s])${key}\\s*=\\s*([a-zA-Z]+)`, 'i').exec(withoutComments);
     const value = match?.[1]?.toLowerCase() as AuthVerdict | undefined;
     if (value && VALID_VERDICTS.has(value)) {
       return value;
@@ -133,6 +163,15 @@ function parseReferencesHeader(headerVal: string | undefined): string[] {
     .filter(Boolean);
 }
 
+const MAX_INBOUND_ATTACHMENTS = 30;
+const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
+
+function extractEmailAddressOnly(raw: string): string {
+  const cleaned = raw.trim().toLowerCase();
+  const angle = /<([^>]+)>/.exec(cleaned);
+  return (angle?.[1] ?? cleaned).trim();
+}
+
 export async function ingestRawEmail(options: IngestRawEmailOptions): Promise<IngestResult> {
   const { db, dataDir, edgeId, rawEml, envelopeTo, envelopeFrom } = options;
 
@@ -184,20 +223,21 @@ export async function ingestRawEmail(options: IngestRawEmailOptions): Promise<In
     'unknown@unknown.local';
   const fromName = parsed.from?.name?.trim() || '';
 
-  // 3. Determine recipient business & identity
-  const candidateRecipients: string[] = [];
-  if (envelopeTo) candidateRecipients.push(envelopeTo.trim().toLowerCase());
-  const deliveredTo = getHeader('delivered-to');
-  if (deliveredTo) candidateRecipients.push(deliveredTo.trim().toLowerCase());
-  for (const t of toList) candidateRecipients.push(t.address);
-  for (const c of ccList) candidateRecipients.push(c.address);
-
+  // 3. Determine recipient business & identity strictly from SMTP envelope recipient first
+  // so untrusted To/Cc/Delivered-To headers cannot hijack routing into another business.
   let businessRow:
     | { id: string; slug: string; domain: string }
     | undefined;
   let identityId: string | null = null;
 
-  for (const addr of candidateRecipients) {
+  const envRecipient = envelopeTo ? extractEmailAddressOnly(envelopeTo) : '';
+  const headerRecipients: string[] = [];
+  const deliveredTo = getHeader('delivered-to');
+  if (deliveredTo) headerRecipients.push(extractEmailAddressOnly(deliveredTo));
+  for (const t of toList) headerRecipients.push(t.address);
+  for (const c of ccList) headerRecipients.push(c.address);
+
+  if (envRecipient) {
     const idHit = db
       .prepare(
         `SELECT i.id AS identity_id, b.id AS business_id, b.slug, b.domain
@@ -206,27 +246,67 @@ export async function ingestRawEmail(options: IngestRawEmailOptions): Promise<In
          WHERE LOWER(i.email) = ?
          LIMIT 1`,
       )
-      .get(addr) as
+      .get(envRecipient) as
       | { identity_id: string; business_id: string; slug: string; domain: string }
       | undefined;
 
     if (idHit) {
       identityId = idHit.identity_id;
       businessRow = { id: idHit.business_id, slug: idHit.slug, domain: idHit.domain };
-      break;
-    }
-  }
+    } else {
+      const envDomain = extractDomainFromAddress(envRecipient);
+      if (envDomain) {
+        const bizHit = db
+          .prepare(`SELECT id, slug, domain FROM businesses WHERE LOWER(domain) = ? LIMIT 1`)
+          .get(envDomain) as { id: string; slug: string; domain: string } | undefined;
 
-  if (!businessRow) {
-    for (const addr of candidateRecipients) {
-      const domain = extractDomainFromAddress(addr);
-      if (!domain) continue;
-      const bizHit = db
-        .prepare(`SELECT id, slug, domain FROM businesses WHERE LOWER(domain) = ? LIMIT 1`)
-        .get(domain) as { id: string; slug: string; domain: string } | undefined;
-      if (bizHit) {
-        businessRow = bizHit;
+        if (bizHit) {
+          businessRow = bizHit;
+          for (const addr of headerRecipients) {
+            if (!addr) continue;
+            const aliasHit = db
+              .prepare(`SELECT id FROM identities WHERE business_id = ? AND LOWER(email) = ? LIMIT 1`)
+              .get(bizHit.id, addr) as { id: string } | undefined;
+            if (aliasHit) {
+              identityId = aliasHit.id;
+              break;
+            }
+          }
+        }
+      }
+    }
+  } else {
+    // Only when no SMTP envelopeTo was provided (e.g. direct local .eml import)
+    for (const addr of headerRecipients) {
+      const idHit = db
+        .prepare(
+          `SELECT i.id AS identity_id, b.id AS business_id, b.slug, b.domain
+           FROM identities i
+           JOIN businesses b ON b.id = i.business_id
+           WHERE LOWER(i.email) = ?
+           LIMIT 1`,
+        )
+        .get(addr) as
+        | { identity_id: string; business_id: string; slug: string; domain: string }
+        | undefined;
+
+      if (idHit) {
+        identityId = idHit.identity_id;
+        businessRow = { id: idHit.business_id, slug: idHit.slug, domain: idHit.domain };
         break;
+      }
+    }
+    if (!businessRow) {
+      for (const addr of headerRecipients) {
+        const domain = extractDomainFromAddress(addr);
+        if (!domain) continue;
+        const bizHit = db
+          .prepare(`SELECT id, slug, domain FROM businesses WHERE LOWER(domain) = ? LIMIT 1`)
+          .get(domain) as { id: string; slug: string; domain: string } | undefined;
+        if (bizHit) {
+          businessRow = bizHit;
+          break;
+        }
       }
     }
   }
@@ -264,10 +344,13 @@ export async function ingestRawEmail(options: IngestRawEmailOptions): Promise<In
   }
 
   // 4. Write raw .eml atomically to Maildir BEFORE SQLite commit
-  const sentDate = parsed.date ? new Date(parsed.date) : new Date();
-  const validSentAt = Number.isNaN(sentDate.getTime())
-    ? new Date().toISOString()
-    : sentDate.toISOString();
+  const nowMs = Date.now();
+  const parsedDate = parsed.date ? new Date(parsed.date) : null;
+  // Clamp future Date headers to prevent inbox pinning attacks
+  const validSentAt =
+    parsedDate && !Number.isNaN(parsedDate.getTime()) && parsedDate.getTime() <= nowMs + MAX_FUTURE_SKEW_MS
+      ? parsedDate.toISOString()
+      : new Date(nowMs).toISOString();
 
   const year = validSentAt.slice(0, 4);
   const month = validSentAt.slice(5, 7);
@@ -288,7 +371,7 @@ export async function ingestRawEmail(options: IngestRawEmailOptions): Promise<In
     storagePath: string;
   }> = [];
 
-  for (const att of parsed.attachments ?? []) {
+  for (const att of (parsed.attachments ?? []).slice(0, MAX_INBOUND_ATTACHMENTS)) {
     const attId = `att_${crypto.randomUUID()}`;
     const safeName = sanitizeFilename(att.filename ?? undefined);
     const contentBuf =
@@ -321,17 +404,14 @@ export async function ingestRawEmail(options: IngestRawEmailOptions): Promise<In
   const snippet = makeSnippet(bodyText, bodyHtml);
   const inReplyTo = cleanMessageId(parsed.inReplyTo ?? getHeader('in-reply-to'));
   const references = parseReferencesHeader(parsed.references ?? getHeader('references'));
-  const authResults = parseAuthenticationResults(getHeader('authentication-results'));
+  const authResults = parseAuthenticationResults(headersMap['authentication-results']);
 
-  const participantAddresses = [
-    fromAddress,
-    ...toList.map((t) => t.address),
-    ...ccList.map((c) => c.address),
-  ];
+  const participantAddresses = [fromAddress];
 
   const tx = db.transaction((): string => {
     const { threadId } = resolveOrCreateThread(db, {
       businessId: businessRow!.id,
+      businessDomain: businessRow!.domain,
       subject,
       inReplyTo,
       references,

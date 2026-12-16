@@ -21,7 +21,8 @@ try {
   if (Test-Path $dbPath) {
     $destDb = Join-Path $stageDir "mail.db"
     if (Get-Command sqlite3 -ErrorAction SilentlyContinue) {
-      & sqlite3 $dbPath ".backup '$destDb'"
+      $escapedDest = $destDb.Replace("'", "''")
+      & sqlite3 $dbPath ".backup '$escapedDest'"
     } else {
       # Safe WAL-aware backup via Node + better-sqlite3 if available, otherwise copy
       $nodeScript = @"

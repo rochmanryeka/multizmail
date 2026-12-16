@@ -1,6 +1,19 @@
-import { validateSafeHttpsUrl } from '@multibiz/shared';
+import dns from 'node:dns/promises';
+import { isPrivateOrLocalHost, validateSafeHttpsUrl } from '@multibiz/shared';
 import { formatEmailAddress, type BuiltOutboundEmail } from '../mime-builder.js';
 import type { CustomHttpProviderConfig, ProviderSendResult } from './types.js';
+
+async function assertPublicDnsResolution(hostname: string): Promise<void> {
+  const records = await dns.lookup(hostname, { all: true });
+  if (records.length === 0) {
+    throw new Error('Could not resolve Custom HTTP Relay hostname');
+  }
+  for (const rec of records) {
+    if (isPrivateOrLocalHost(rec.address)) {
+      throw new Error('Blocked Custom HTTP Relay URL: hostname resolves to a private or loopback IP');
+    }
+  }
+}
 
 export async function sendViaCustomHttp(
   config: CustomHttpProviderConfig,
@@ -64,6 +77,10 @@ export async function sendViaCustomHttp(
   if (!safeCheck.ok) {
     throw new Error(`Blocked Custom HTTP Relay URL: ${safeCheck.reason}`);
   }
+  // Defend against DNS rebinding to private/loopback/metadata IPs on Node.js runtime
+  if (fetchImpl === fetch) {
+    await assertPublicDnsResolution(safeCheck.url.hostname);
+  }
 
   const res = await fetchImpl(safeCheck.url.toString(), {
     method: 'POST',
@@ -98,6 +115,7 @@ export async function verifyCustomHttp(
   if (!safeCheck.ok) {
     throw new Error(safeCheck.reason);
   }
+  await assertPublicDnsResolution(safeCheck.url.hostname);
   return {
     ok: true,
     message: `Custom HTTP Relay configured (${safeCheck.url.host}). Provide a test email to send a live test.`,

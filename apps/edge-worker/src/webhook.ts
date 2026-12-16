@@ -1,4 +1,4 @@
-import type { EdgePushWebhookPayload } from '@multibiz/shared';
+import { validateSafeHttpsUrl, type EdgePushWebhookPayload } from '@multibiz/shared';
 import type { Env } from './types.js';
 
 const encoder = new TextEncoder();
@@ -47,6 +47,10 @@ export async function sendHybridPushPing(
   if (!url || !secret) {
     return;
   }
+  const safeUrl = validateSafeHttpsUrl(url);
+  if (!safeUrl.ok) {
+    return;
+  }
 
   const timestampSec = Math.floor(Date.now() / 1000);
   const timestampStr = String(timestampSec);
@@ -60,7 +64,7 @@ export async function sendHybridPushPing(
 
   try {
     const signature = await signWebhookPayload(secret, timestampStr, body);
-    const response = await fetchImpl(url, {
+    const response = await fetchImpl(safeUrl.url.toString(), {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -68,6 +72,7 @@ export async function sendHybridPushPing(
         'x-edge-signature': signature,
       },
       body,
+      redirect: 'error',
       signal: AbortSignal.timeout(4000),
     });
 

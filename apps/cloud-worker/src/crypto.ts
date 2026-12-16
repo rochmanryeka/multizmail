@@ -2,6 +2,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 export const SESSION_COOKIE_NAME = 'mbz_session';
+export const HOST_SESSION_COOKIE_NAME = '__Host-mbz_session';
 const SESSION_TTL_SEC = 7 * 24 * 60 * 60; // 7 days
 
 function hexToBytes(hex: string): Uint8Array {
@@ -149,16 +150,18 @@ async function hmacSha256Hex(secret: string, message: string): Promise<string> {
 /**
  * Domain-separated key derivation so APP_MASTER_KEY (AES-256-GCM) is never
  * reused directly as an HMAC session signing key when SESSION_SECRET is unset.
+ * Also mixes in ADMIN_PASSWORD so rotating the admin password immediately
+ * invalidates all previously issued session cookies.
  */
 export async function deriveSessionSigningKey(
   explicitSessionSecret: string | undefined,
   masterKey: string | undefined,
+  adminPassword?: string | undefined,
 ): Promise<string> {
-  const explicit = explicitSessionSecret?.trim();
-  if (explicit) return explicit;
-  const master = masterKey?.trim();
-  if (!master) return '';
-  return hmacSha256Hex(master, 'zmail:session-signing-key:v1');
+  const baseSecret = explicitSessionSecret?.trim() || masterKey?.trim() || '';
+  if (!baseSecret) return '';
+  const pwPart = adminPassword ? `:${await hmacSha256Hex(baseSecret, `pw:${adminPassword}`)}` : '';
+  return hmacSha256Hex(baseSecret, `zmail:session-signing-key:v2${pwPart}`);
 }
 
 export async function hashClientIp(ip: string, secret: string): Promise<string> {

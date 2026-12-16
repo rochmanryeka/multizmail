@@ -4,6 +4,7 @@ import type { DbClient } from '../db/client.js';
 
 export interface ThreadResolutionInput {
   businessId: string;
+  businessDomain?: string;
   subject: string;
   inReplyTo: string | null;
   references: string[];
@@ -99,12 +100,22 @@ export function resolveOrCreateThread(
       participants_json: string;
     }>;
 
-    const incomingSet = new Set(input.participantAddresses.map((a) => a.toLowerCase()));
+    const ownDomain = input.businessDomain?.trim().toLowerCase();
+    const externalIncoming = new Set(
+      input.participantAddresses
+        .map((a) => a.trim().toLowerCase())
+        .filter((a) => a && (!ownDomain || !a.endsWith(`@${ownDomain}`))),
+    );
 
     for (const candidate of candidates) {
       try {
         const existing = JSON.parse(candidate.participants_json) as EmailAddress[];
-        const overlaps = existing.some((p) => incomingSet.has(p.address.toLowerCase()));
+        const overlaps =
+          externalIncoming.size > 0 &&
+          existing.some((p) => {
+            const addr = p.address.trim().toLowerCase();
+            return (!ownDomain || !addr.endsWith(`@${ownDomain}`)) && externalIncoming.has(addr);
+          });
         if (overlaps) {
           maybeUnarchiveThread(db, candidate.id, input.direction);
           return { threadId: candidate.id, isNew: false };

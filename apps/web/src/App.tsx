@@ -302,6 +302,9 @@ export function App() {
   );
 
   const openDraftInComposer = useCallback((draft: DraftDTO) => {
+    const safeDraftHtml = draft.bodyHtml.trim()
+      ? sanitizeSignatureHtml(draft.bodyHtml)
+      : '';
     setComposer({
       draftId: draft.id,
       businessId: draft.businessId,
@@ -313,7 +316,7 @@ export function App() {
       cc: draft.cc,
       bcc: draft.bcc,
       subject: draft.subject,
-      bodyHtml: draft.bodyHtml,
+      bodyHtml: safeDraftHtml,
       bodyText: draft.bodyText,
       attachments: draft.attachments,
     });

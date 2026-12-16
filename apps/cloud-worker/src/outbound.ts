@@ -1,4 +1,9 @@
-import { validateSafeHttpsUrl, type CustomHttpPayloadFormat, type EmailAddress } from '@multibiz/shared';
+import {
+  stripHeaderCrlf,
+  validateSafeHttpsUrl,
+  type CustomHttpPayloadFormat,
+  type EmailAddress,
+} from '@multibiz/shared';
 import { encodeBytesToBase64 } from './blobs.js';
 import type { DecryptedCloudProviderConfig } from './types.js';
 
@@ -47,7 +52,7 @@ export function htmlToPlainText(html: string): string {
 }
 
 export function normalizeReplySubject(subject: string, isReply: boolean): string {
-  const trimmed = subject.trim() || '(No Subject)';
+  const trimmed = stripHeaderCrlf(subject) || '(No Subject)';
   if (!isReply) return trimmed;
   if (/^re:\s*/i.test(trimmed)) {
     return trimmed.replace(/^(re:\s*)+/i, 'Re: ');
@@ -57,10 +62,13 @@ export function normalizeReplySubject(subject: string, isReply: boolean): string
 
 function buildCustomHeaders(email: CloudOutboundEmail): Record<string, string> {
   const headers: Record<string, string> = {
-    'Message-ID': email.messageId,
+    'Message-ID': stripHeaderCrlf(email.messageId),
   };
-  if (email.inReplyTo) headers['In-Reply-To'] = email.inReplyTo;
-  if (email.references.length > 0) headers['References'] = email.references.join(' ');
+  if (email.inReplyTo) headers['In-Reply-To'] = stripHeaderCrlf(email.inReplyTo);
+  if (email.references.length > 0) {
+    const cleanRefs = email.references.map(stripHeaderCrlf).filter(Boolean);
+    if (cleanRefs.length > 0) headers['References'] = cleanRefs.join(' ');
+  }
   return headers;
 }
 

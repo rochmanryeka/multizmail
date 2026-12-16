@@ -5,6 +5,7 @@ import { api } from '../../lib/api.js';
 
 interface RecipientFieldProps {
   label: string;
+  businessId?: string;
   recipients: EmailAddress[];
   onChange: (next: EmailAddress[]) => void;
   draftText: string;
@@ -59,6 +60,7 @@ function getInitials(name: string | undefined, email: string): string {
 export function RecipientField(props: RecipientFieldProps) {
   const {
     label,
+    businessId,
     recipients,
     onChange,
     draftText,
@@ -89,7 +91,7 @@ export function RecipientField(props: RecipientFieldProps) {
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void api
-        .searchContacts(q)
+        .searchContacts(q, businessId)
         .then((res) => {
           if (cancelled) return;
           const existing = new Set(recipients.map((r) => r.address.toLowerCase()));
@@ -113,7 +115,7 @@ export function RecipientField(props: RecipientFieldProps) {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [draftText, isFocused, recipients]);
+  }, [draftText, isFocused, recipients, businessId]);
 
   // Dismiss dropdown when clicking outside the field container
   useEffect(() => {

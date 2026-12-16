@@ -251,8 +251,22 @@ export function createDraftAndSendRoutes(options: {
 
   app.delete('/drafts/:id', (c) => {
     const id = c.req.param('id');
+    const attRows = db
+      .prepare(`SELECT storage_path FROM attachments WHERE draft_id = ?`)
+      .all(id) as Array<{ storage_path: string }>;
     const res = db.prepare(`DELETE FROM drafts WHERE id = ?`).run(id);
     if (res.changes === 0) return c.json({ error: 'NOT_FOUND' }, 404);
+    const resolvedBase = path.resolve(dataDir);
+    for (const a of attRows) {
+      const absPath = path.resolve(dataDir, a.storage_path);
+      if (absPath.startsWith(resolvedBase + path.sep)) {
+        try {
+          fs.rmSync(absPath, { force: true });
+        } catch {
+          // ignore missing file
+        }
+      }
+    }
     return c.json({ ok: true, deletedId: id });
   });
 

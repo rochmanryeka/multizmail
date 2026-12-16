@@ -24,20 +24,41 @@ export function sanitizeEmailHtml(
 
   let blockedRemoteCount = 0;
 
-  // Sanitize strictly with DOMPurify first
+  // Sanitize strictly with DOMPurify first (also forbid <style>/<link> to prevent UI redressing & CSS trackers)
   const clean = DOMPurify.sanitize(rawHtml, {
-    FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'meta', 'base'],
+    FORBID_TAGS: [
+      'script',
+      'iframe',
+      'object',
+      'embed',
+      'form',
+      'input',
+      'button',
+      'meta',
+      'base',
+      'style',
+      'link',
+    ],
     FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'formaction'],
     ALLOW_DATA_ATTR: false,
   });
 
-  // Parse sanitized DOM to resolve cid: and optionally block remote http/https images
+  // Parse sanitized DOM to resolve cid: and block remote http/https images & CSS trackers
   const parser = new DOMParser();
   const doc = parser.parseFromString(clean, 'text/html');
+
+  const isRemoteUrl = (val: string) => /^https?:\/\//i.test(val) || val.startsWith('//');
 
   const images = doc.querySelectorAll('img');
   images.forEach((img) => {
     const src = (img.getAttribute('src') ?? '').trim();
+    const srcset = (img.getAttribute('srcset') ?? '').trim();
+
+    if (srcset && !allowRemoteImages) {
+      blockedRemoteCount += 1;
+      img.removeAttribute('srcset');
+    }
+
     if (src.toLowerCase().startsWith('cid:')) {
       const cid = src.slice(4).replace(/^<|>$/g, '').toLowerCase();
       const localUrl = cidMap.get(cid);
@@ -49,7 +70,7 @@ export function sanitizeEmailHtml(
       return;
     }
 
-    if (/^https?:\/\//i.test(src) || src.startsWith('//')) {
+    if (isRemoteUrl(src)) {
       if (!allowRemoteImages) {
         blockedRemoteCount += 1;
         img.setAttribute('data-blocked-src', src);
@@ -63,14 +84,52 @@ export function sanitizeEmailHtml(
     }
   });
 
-  // Ensure all links open safely in a new tab with noopener noreferrer
+  if (!allowRemoteImages) {
+    // Strip remote srcset, poster, background attributes, and inline CSS url(...) tracking pixels
+    doc.querySelectorAll('source[srcset]').forEach((el) => {
+      blockedRemoteCount += 1;
+      el.removeAttribute('srcset');
+    });
+    doc.querySelectorAll('video[poster]').forEach((el) => {
+      const poster = (el.getAttribute('poster') ?? '').trim();
+      if (isRemoteUrl(poster)) {
+        blockedRemoteCount += 1;
+        el.removeAttribute('poster');
+      }
+    });
+    doc.querySelectorAll('[background]').forEach((el) => {
+      const bg = (el.getAttribute('background') ?? '').trim();
+      if (isRemoteUrl(bg)) {
+        blockedRemoteCount += 1;
+        el.removeAttribute('background');
+      }
+    });
+    doc.querySelectorAll('[style]').forEach((el) => {
+      const styleVal = el.getAttribute('style') ?? '';
+      if (/url\s*\(/i.test(styleVal)) {
+        blockedRemoteCount += 1;
+        el.setAttribute('style', styleVal.replace(/url\s*\([^)]*\)/gi, 'none'));
+      }
+    });
+  }
+
+  // Enforce strict URL allowlist (http/https/mailto) on all links and open safely in a new tab
+  const ALLOWED_LINK_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
   doc.querySelectorAll('a').forEach((a) => {
     const href = (a.getAttribute('href') ?? '').trim();
-    if (/^javascript:/i.test(href) || /^vbscript:/i.test(href)) {
-      a.removeAttribute('href');
-    } else {
+    if (!href) return;
+    if (href.startsWith('#')) return;
+    try {
+      const parsed = new URL(href);
+      if (!ALLOWED_LINK_PROTOCOLS.has(parsed.protocol.toLowerCase())) {
+        a.removeAttribute('href');
+        return;
+      }
+      a.setAttribute('href', parsed.toString());
       a.setAttribute('target', '_blank');
       a.setAttribute('rel', 'noopener noreferrer');
+    } catch {
+      a.removeAttribute('href');
     }
   });
 

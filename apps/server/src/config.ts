@@ -18,9 +18,12 @@ const envSchema = z.object({
   EDGE_WORKER_URL: z.string().trim().url().optional().or(z.literal('')),
   EDGE_SYNC_TOKEN: z.string().trim().optional().default(''),
   EDGE_WEBHOOK_SECRET: z.string().trim().optional().default(''),
+  LOCAL_AUTH_TOKEN: z.string().trim().optional().default(''),
   SYNC_INTERVAL_MS: z.coerce.number().int().min(5000).default(45000),
   MAX_OUTBOUND_ATTACHMENT_MB: z.coerce.number().min(1).max(25).default(15),
 });
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 
 export type AppConfig = Omit<z.infer<typeof envSchema>, 'EDGE_WORKER_URL'> & {
   EDGE_WORKER_URL: string | null;
@@ -29,6 +32,11 @@ export type AppConfig = Omit<z.infer<typeof envSchema>, 'EDGE_WORKER_URL'> & {
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const parsed = envSchema.parse(env);
+  if (!LOOPBACK_HOSTS.has(parsed.HOST.toLowerCase()) && !parsed.LOCAL_AUTH_TOKEN) {
+    throw new Error(
+      `Refusing to bind unauthenticated local server to non-loopback host "${parsed.HOST}". Set HOST=127.0.0.1 or configure LOCAL_AUTH_TOKEN.`,
+    );
+  }
   const edgeUrl =
     parsed.EDGE_WORKER_URL && parsed.EDGE_WORKER_URL.length > 0
       ? parsed.EDGE_WORKER_URL.replace(/\/+$/, '')

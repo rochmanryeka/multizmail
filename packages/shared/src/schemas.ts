@@ -26,35 +26,34 @@ export const emailAddressSchema = z.object({
   address: z.string().trim().email(),
 });
 
+export const dkimSelectorSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(
+    /^[a-zA-Z0-9_-]{1,63}(\.[a-zA-Z0-9_-]{1,63})?$/,
+    'DKIM selector may only contain letters, digits, underscores, hyphens, and dots',
+  );
+
+export function stripHeaderCrlf(value: string): string {
+  return value.replace(/[\r\n]+/g, ' ').trim();
+}
+
+export function escapeHtmlText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
 // --- Outbound Provider Config Schemas ---
-
-export const smtpProviderConfigSchema = z.object({
-  providerType: z.literal('smtp'),
-  host: z.string().trim().min(1),
-  port: z.number().int().min(1).max(65535),
-  secure: z.boolean().default(false),
-  user: z.string().trim().min(1),
-  pass: z.string().min(1),
-  dkimSelector: z.string().trim().min(1).max(64).default('default'),
-});
-
-export const resendProviderConfigSchema = z.object({
-  providerType: z.literal('resend'),
-  apiKey: z.string().trim().min(1),
-  dkimSelector: z.string().trim().min(1).max(64).default('resend'),
-});
-
-export const brevoProviderConfigSchema = z.object({
-  providerType: z.literal('brevo'),
-  apiKey: z.string().trim().min(1),
-  dkimSelector: z.string().trim().min(1).max(64).default('mail'),
-});
-
-export const smtp2goProviderConfigSchema = z.object({
-  providerType: z.literal('smtp2go'),
-  apiKey: z.string().trim().min(1),
-  dkimSelector: z.string().trim().min(1).max(64).default('s1'),
-});
 
 const FORBIDDEN_AUTH_HEADERS = new Set([
   'host',
@@ -66,14 +65,20 @@ const FORBIDDEN_AUTH_HEADERS = new Set([
   'referer',
 ]);
 
-function isPrivateOrLocalHost(rawHostname: string): boolean {
-  const host = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+export function isPrivateOrLocalHost(rawHostname: string): boolean {
+  // Strip IPv6 brackets and trailing FQDN dots (e.g. "localhost." -> "localhost")
+  const host = rawHostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
   if (!host) return true;
   if (
     host === 'localhost' ||
     host.endsWith('.localhost') ||
     host.endsWith('.local') ||
     host.endsWith('.internal') ||
+    host.endsWith('.localdomain') ||
     host === '0.0.0.0' ||
     host === '::1' ||
     host === '::'
@@ -81,25 +86,37 @@ function isPrivateOrLocalHost(rawHostname: string): boolean {
     return true;
   }
 
-  // IPv4 literal checks (RFC 1918, loopback, link-local / cloud metadata, CGNAT)
+  // IPv4 literal checks (RFC 1918, loopback, link-local / cloud metadata, CGNAT, benchmarking, multicast, reserved)
   const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (ipv4) {
-    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    const c = Number(ipv4[3]);
+    const d = Number(ipv4[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return true;
     if (a === 0 || a === 10 || a === 127) return true;
     if (a === 169 && b === 254) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
     if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a >= 224) return true; // Multicast (224.0.0.0/4) & reserved/broadcast (240.0.0.0/4)
     return false;
   }
 
-  // IPv6 private/link-local/mapped literals
+  // IPv6 private/link-local/multicast/NAT64/mapped literals
   if (host.includes(':')) {
+    const normalizedV6 = host.replace(/^0+:0+:0+:0+:0+:/, '::');
     if (
-      host.startsWith('fc') ||
-      host.startsWith('fd') ||
-      host.startsWith('fe80') ||
-      host.startsWith('::ffff:')
+      host === '0:0:0:0:0:0:0:1' ||
+      host === '0:0:0:0:0:0:0:0' ||
+      /^f[cd][0-9a-f]{0,2}:/.test(host) || // ULA fc00::/7
+      /^fe[89ab][0-9a-f]:/.test(host) || // Link-local fe80::/10
+      /^ff[0-9a-f]{0,2}:/.test(host) || // Multicast ff00::/8
+      host.startsWith('64:ff9b:') || // NAT64 well-known prefix
+      host.startsWith('::ffff:') ||
+      normalizedV6.startsWith('::ffff:') ||
+      /^::\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
     ) {
       return true;
     }
@@ -127,6 +144,44 @@ export function validateSafeHttpsUrl(rawUrl: string): { ok: true; url: URL } | {
   return { ok: true, url: parsed };
 }
 
+export const smtpProviderConfigSchema = z.object({
+  providerType: z.literal('smtp'),
+  host: z
+    .string()
+    .trim()
+    .min(1)
+    .max(255)
+    .refine((h) => !isPrivateOrLocalHost(h), 'Private, loopback, and local SMTP hosts are not allowed'),
+  port: z
+    .number()
+    .int()
+    .min(1)
+    .max(65535)
+    .refine((p) => p !== 25, 'Direct port 25 SMTP is blocked; use submission port 587 or 465'),
+  secure: z.boolean().default(false),
+  user: z.string().trim().min(1).max(320),
+  pass: z.string().min(1).max(1000),
+  dkimSelector: dkimSelectorSchema.default('default'),
+});
+
+export const resendProviderConfigSchema = z.object({
+  providerType: z.literal('resend'),
+  apiKey: z.string().trim().min(1).max(512).refine((v) => !/[\r\n]/.test(v), 'API key cannot contain newlines'),
+  dkimSelector: dkimSelectorSchema.default('resend'),
+});
+
+export const brevoProviderConfigSchema = z.object({
+  providerType: z.literal('brevo'),
+  apiKey: z.string().trim().min(1).max(512).refine((v) => !/[\r\n]/.test(v), 'API key cannot contain newlines'),
+  dkimSelector: dkimSelectorSchema.default('mail'),
+});
+
+export const smtp2goProviderConfigSchema = z.object({
+  providerType: z.literal('smtp2go'),
+  apiKey: z.string().trim().min(1).max(512).refine((v) => !/[\r\n]/.test(v), 'API key cannot contain newlines'),
+  dkimSelector: dkimSelectorSchema.default('s1'),
+});
+
 export const customHttpProviderConfigSchema = z.object({
   providerType: z.literal('custom_http'),
   endpointUrl: z
@@ -136,7 +191,7 @@ export const customHttpProviderConfigSchema = z.object({
     .superRefine((val, ctx) => {
       const check = validateSafeHttpsUrl(val);
       if (!check.ok) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: check.reason });
+        ctx.addIssue({ code: 'custom', message: check.reason });
       }
     }),
   authHeaderName: z
@@ -159,9 +214,10 @@ export const customHttpProviderConfigSchema = z.object({
     .string()
     .trim()
     .min(1)
+    .max(512)
     .refine((val) => !/[\r\n]/.test(val), 'API key cannot contain newlines'),
   payloadFormat: z.enum(['standard', 'brevo', 'smtp2go', 'resend']).default('standard'),
-  dkimSelector: z.string().trim().min(1).max(64).default('default'),
+  dkimSelector: dkimSelectorSchema.default('default'),
 });
 
 export const upsertProviderSchema = z.discriminatedUnion('providerType', [
@@ -250,32 +306,36 @@ export const bulkThreadRequestSchema = z
 export const draftModeSchema = z.enum(['new', 'reply', 'reply_all', 'forward']);
 
 export const upsertDraftSchema = z.object({
-  businessId: z.string().min(1),
-  identityId: z.string().min(1),
-  threadId: z.string().min(1).nullable().optional(),
-  replyToMessageId: z.string().min(1).nullable().optional(),
+  businessId: z.string().min(1).max(128),
+  identityId: z.string().min(1).max(128),
+  threadId: z.string().min(1).max(128).nullable().optional(),
+  replyToMessageId: z.string().min(1).max(128).nullable().optional(),
   mode: draftModeSchema.default('new'),
-  to: z.array(emailAddressSchema).default([]),
-  cc: z.array(emailAddressSchema).default([]),
-  bcc: z.array(emailAddressSchema).default([]),
-  subject: z.string().max(998).default(''),
+  to: z.array(emailAddressSchema).max(100).default([]),
+  cc: z.array(emailAddressSchema).max(100).default([]),
+  bcc: z.array(emailAddressSchema).max(100).default([]),
+  subject: z.string().max(998).default('').transform(stripHeaderCrlf),
   bodyHtml: z.string().max(2_000_000).default(''),
   bodyText: z.string().max(1_000_000).default(''),
 });
 
 export const sendEmailRequestSchema = z.object({
-  draftId: z.string().min(1).optional(),
-  businessId: z.string().min(1),
-  identityId: z.string().min(1),
-  threadId: z.string().min(1).optional(),
-  replyToMessageId: z.string().min(1).optional(),
-  to: z.array(emailAddressSchema).min(1, 'At least one recipient is required'),
-  cc: z.array(emailAddressSchema).default([]),
-  bcc: z.array(emailAddressSchema).default([]),
-  subject: z.string().max(998).default('(No Subject)'),
+  draftId: z.string().min(1).max(128).optional(),
+  businessId: z.string().min(1).max(128),
+  identityId: z.string().min(1).max(128),
+  threadId: z.string().min(1).max(128).optional(),
+  replyToMessageId: z.string().min(1).max(128).optional(),
+  to: z.array(emailAddressSchema).min(1, 'At least one recipient is required').max(100),
+  cc: z.array(emailAddressSchema).max(100).default([]),
+  bcc: z.array(emailAddressSchema).max(100).default([]),
+  subject: z
+    .string()
+    .max(998)
+    .default('(No Subject)')
+    .transform((s) => stripHeaderCrlf(s) || '(No Subject)'),
   bodyHtml: z.string().max(2_000_000).default(''),
   bodyText: z.string().max(1_000_000).default(''),
-  attachmentIds: z.array(z.string().min(1)).default([]),
+  attachmentIds: z.array(z.string().min(1).max(128)).max(25).default([]),
   immediate: z.boolean().default(false),
 });
 

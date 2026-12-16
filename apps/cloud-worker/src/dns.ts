@@ -1,4 +1,4 @@
-import type { DnsCheckResult } from '@multibiz/shared';
+import { dkimSelectorSchema, type DnsCheckResult } from '@multibiz/shared';
 
 interface DohAnswer {
   name: string;
@@ -107,7 +107,8 @@ export async function checkDomainDnsCloud(
   }
 
   // 4. DKIM
-  const selector = dkimSelector.trim() || 'default';
+  const parsedSelector = dkimSelectorSchema.safeParse(dkimSelector.trim() || 'default');
+  const selector = parsedSelector.success ? parsedSelector.data : 'default';
   const dkimTxts = await queryDoh(`${selector}._domainkey.${cleanDomain}`, 'TXT', fetchImpl);
   const dkimRecord =
     dkimTxts.find((t) => t.toLowerCase().includes('v=dkim1') || t.toLowerCase().includes('p=')) ??

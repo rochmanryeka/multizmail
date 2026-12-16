@@ -1,8 +1,11 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { Hono } from 'hono';
 import {
   createBusinessSchema,
   createIdentityInputSchema,
+  escapeHtmlText,
   testProviderSchema,
   updateBusinessSchema,
   updateIdentityInputSchema,
@@ -172,11 +175,12 @@ function saveEncryptedProvider(
 
 export function createBusinessRoutes(options: {
   db: DbClient;
+  dataDir?: string;
   masterKeyHex: string;
   outboundRouter: OutboundRouter;
 }): Hono {
   const app = new Hono();
-  const { db, masterKeyHex, outboundRouter } = options;
+  const { db, dataDir, masterKeyHex, outboundRouter } = options;
 
   app.get('/businesses', (c) => {
     const bizRows = db
@@ -382,7 +386,40 @@ export function createBusinessRoutes(options: {
       return c.json({ error: 'FORBIDDEN', message: 'Cannot delete system business' }, 403);
     }
 
+    const filesToDelete: string[] = [];
+    if (dataDir) {
+      const emlRows = db
+        .prepare(`SELECT raw_eml_path FROM messages WHERE business_id = ? AND raw_eml_path IS NOT NULL`)
+        .all(id) as Array<{ raw_eml_path: string }>;
+      const attRows = db
+        .prepare(
+          `SELECT a.storage_path
+           FROM attachments a
+           LEFT JOIN messages m ON m.id = a.message_id
+           LEFT JOIN drafts d ON d.id = a.draft_id
+           WHERE m.business_id = ? OR d.business_id = ?`,
+        )
+        .all(id, id) as Array<{ storage_path: string }>;
+      for (const r of emlRows) filesToDelete.push(r.raw_eml_path);
+      for (const a of attRows) filesToDelete.push(a.storage_path);
+    }
+
     db.prepare(`DELETE FROM businesses WHERE id = ?`).run(id);
+
+    if (dataDir && filesToDelete.length > 0) {
+      const resolvedBase = path.resolve(dataDir);
+      for (const rel of filesToDelete) {
+        const absPath = path.resolve(dataDir, rel);
+        if (absPath.startsWith(resolvedBase + path.sep)) {
+          try {
+            fs.rmSync(absPath, { force: true });
+          } catch {
+            // ignore missing file
+          }
+        }
+      }
+    }
+
     return c.json({ ok: true, deletedId: id });
   });
 
@@ -556,8 +593,8 @@ export function createBusinessRoutes(options: {
           from: fromAddr,
           replyTo: defaultIdentity?.reply_to ?? null,
           to: [{ address: parsed.data.testEmail }],
-          subject: `MultiBiz Webmail Test — ${biz.name}`,
-          bodyHtml: `<p>Hello! This is an anti-spam deliverability test email from <strong>${biz.name}</strong> (${biz.domain}).</p>`,
+          subject: `MultiZmail Webmail Test — ${biz.name}`,
+          bodyHtml: `<p>Hello! This is an anti-spam deliverability test email from <strong>${escapeHtmlText(biz.name)}</strong> (${escapeHtmlText(biz.domain)}).</p>`,
           bodyText: `Hello! This is an anti-spam deliverability test email from ${biz.name} (${biz.domain}).`,
         });
 

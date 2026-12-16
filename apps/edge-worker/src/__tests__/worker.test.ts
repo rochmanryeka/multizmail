@@ -244,7 +244,7 @@ describe('Cloudflare Edge Worker', () => {
 
     const downloaded = new Uint8Array(await rawResp.arrayBuffer());
     expect(downloaded.byteLength).toBe(rawBytes.byteLength);
-    expect(Buffer.compare(Buffer.from(downloaded), Buffer.from(rawBytes))).toBe(0);
+    expect(downloaded).toEqual(rawBytes);
   });
 
   it('stores and purges objects cleanly in r2 mode', async () => {

@@ -1,5 +1,5 @@
 import dns from 'node:dns/promises';
-import type { DnsCheckResult } from '@multibiz/shared';
+import { dkimSelectorSchema, type DnsCheckResult } from '@multibiz/shared';
 
 export interface DnsResolverLike {
   resolveMx(hostname: string): Promise<Array<{ exchange: string; priority: number }>>;
@@ -135,7 +135,8 @@ export async function checkDomainDns(
   }
 
   // 4. DKIM Check
-  const selector = dkimSelector.trim() || 'default';
+  const parsedSelector = dkimSelectorSchema.safeParse(dkimSelector.trim() || 'default');
+  const selector = parsedSelector.success ? parsedSelector.data : 'default';
   let dkim: DnsCheckResult['dkim'];
   try {
     const dkimRows = await resolver.resolveTxt(`${selector}._domainkey.${cleanDomain}`);

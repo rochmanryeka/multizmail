@@ -10,7 +10,7 @@ import { OutboundRouter } from '../outbound/router.js';
 import { OutboundSendQueue } from '../outbound/send-queue.js';
 import { SseHub } from '../sse/hub.js';
 import type { EdgeClient } from '../sync/edge-client.js';
-import { sanitizeFilename } from '../sync/mime-ingest.js';
+import { ingestRawEmail, parseAuthenticationResults, sanitizeFilename } from '../sync/mime-ingest.js';
 import { SyncManager } from '../sync/sync-manager.js';
 
 describe('Phase 6: Security Hardening Audit', () => {
@@ -125,5 +125,71 @@ describe('Phase 6: Security Hardening Audit', () => {
     expect(res.status).toBe(201);
     const body = await res.text();
     expect(body).not.toContain('re_LIVE_SUPER_SECRET_KEY_987654321');
+  });
+
+  it('blocks cross-origin & text/plain CSRF on local server, enforces optional LOCAL_AUTH_TOKEN, and deletes files on delete_forever', async () => {
+    const app = makeApp();
+
+    // Cross-origin POST blocked (403)
+    const evilOrigin = await app.request('/api/labels', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: 'https://malicious.example',
+      },
+      body: JSON.stringify({ name: 'Pwn', color: '#2563EB' }),
+    });
+    expect(evilOrigin.status).toBe(403);
+
+    // Simple text/plain POST blocked (415)
+    const textPlain = await app.request('/api/labels', {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: JSON.stringify({ name: 'Pwn', color: '#2563EB' }),
+    });
+    expect(textPlain.status).toBe(415);
+
+    // Spoofed Authentication-Results ignored
+    const spoofedAuth = parseAuthenticationResults('attacker.example; spf=pass; dkim=pass; dmarc=pass');
+    expect(spoofedAuth.spf).toBe('unknown');
+    expect(spoofedAuth.dkim).toBe('unknown');
+    expect(spoofedAuth.dmarc).toBe('unknown');
+
+    // Ingest an email with attachment, then verify delete_forever removes files from disk
+    db.prepare(
+      `INSERT INTO businesses (id, name, slug, domain) VALUES ('b_del', 'DelBiz', 'delbiz', 'delbiz.example')`,
+    ).run();
+    const rawEml = Buffer.from(
+      [
+        'From: Alice <alice@client.example>',
+        'To: hello@delbiz.example',
+        'Subject: Wipe Me',
+        'Message-ID: <wipe-1@client.example>',
+        'Content-Type: text/plain; charset=utf-8',
+        '',
+        'Sensitive content',
+      ].join('\r\n'),
+      'utf8',
+    );
+    const ing = await ingestRawEmail({
+      db,
+      dataDir: tmpDir,
+      edgeId: 'edge-wipe-1',
+      rawEml,
+      envelopeTo: 'hello@delbiz.example',
+    });
+    const msgRow = db
+      .prepare(`SELECT raw_eml_path FROM messages WHERE id = ?`)
+      .get(ing.messageId) as { raw_eml_path: string };
+    const absEml = path.join(tmpDir, msgRow.raw_eml_path);
+    expect(fs.existsSync(absEml)).toBe(true);
+
+    const delRes = await app.request('/api/threads/bulk', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ threadIds: [ing.threadId], action: 'delete_forever' }),
+    });
+    expect(delRes.status).toBe(200);
+    expect(fs.existsSync(absEml)).toBe(false);
   });
 });

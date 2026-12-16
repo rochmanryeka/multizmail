@@ -12,13 +12,14 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type {
-  BusinessDTO,
-  CustomHttpPayloadFormat,
-  DnsCheckResult,
-  ProviderType,
-  SyncStatusDTO,
-  UpsertProviderInput,
+import {
+  escapeHtmlText,
+  type BusinessDTO,
+  type CustomHttpPayloadFormat,
+  type DnsCheckResult,
+  type ProviderType,
+  type SyncStatusDTO,
+  type UpsertProviderInput,
 } from '@multibiz/shared';
 import { api } from '../../lib/api.js';
 import { formatRelativeTime } from '../../lib/format.js';
@@ -109,7 +110,7 @@ export function SettingsModal(props: SettingsModalProps) {
           email,
           displayName: bizDisplayName.trim() || bizName.trim(),
           signatureHtml: bizSignature.trim()
-            ? `<p>${bizSignature.trim().replace(/\n/g, '<br/>')}</p>`
+            ? `<p>${escapeHtmlText(bizSignature.trim()).replace(/\n/g, '<br/>')}</p>`
             : '',
           signatureText: bizSignature.trim(),
           isDefault: true,
@@ -134,7 +135,9 @@ export function SettingsModal(props: SettingsModalProps) {
       await api.createIdentity(newIdBizId, {
         email: newIdEmail.trim(),
         displayName: newIdName.trim(),
-        signatureHtml: newIdSig.trim() ? `<p>${newIdSig.trim().replace(/\n/g, '<br/>')}</p>` : '',
+        signatureHtml: newIdSig.trim()
+          ? `<p>${escapeHtmlText(newIdSig.trim()).replace(/\n/g, '<br/>')}</p>`
+          : '',
         signatureText: newIdSig.trim(),
         isDefault: false,
       });

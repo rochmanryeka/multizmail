@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { Hono } from 'hono';
 import {
   createLabelSchema,
+  escapeLikePattern,
   updateLabelSchema,
   type ContactDTO,
   type LabelDTO,
@@ -85,7 +86,7 @@ export function createLabelAndContactRoutes(db: DbClient): Hono {
   });
 
   app.get('/contacts', (c) => {
-    const q = c.req.query('q')?.trim().toLowerCase() || '';
+    const q = (c.req.query('q')?.trim().toLowerCase() || '').slice(0, 120);
     const businessId = c.req.query('businessId')?.trim() || '';
 
     const where: string[] = [];
@@ -96,8 +97,9 @@ export function createLabelAndContactRoutes(db: DbClient): Hono {
       params.push(businessId);
     }
     if (q) {
-      where.push('(LOWER(email) LIKE ? OR LOWER(name) LIKE ?)');
-      params.push(`%${q}%`, `%${q}%`);
+      where.push("(LOWER(email) LIKE ? ESCAPE '\\' OR LOWER(name) LIKE ? ESCAPE '\\')");
+      const pat = `%${escapeLikePattern(q)}%`;
+      params.push(pat, pat);
     }
 
     const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
