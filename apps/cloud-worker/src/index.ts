@@ -53,8 +53,10 @@ import {
 } from './crypto.js';
 import { checkDomainDnsCloud } from './dns.js';
 import {
+  backupWorkspaceMetadataToDrive,
   deleteDriveSyncConfig,
   getDriveSyncSummary,
+  restoreFromGoogleDrive,
   saveDriveSyncConfig,
   syncMessageToDrive,
   syncPendingMessagesToDrive,
@@ -380,6 +382,8 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
         c.req.path === '/api/sync/trigger' ||
         c.req.path === '/api/drive-sync/test' ||
         c.req.path === '/api/drive-sync/backfill' ||
+        c.req.path === '/api/drive-sync/backup-metadata' ||
+        c.req.path === '/api/drive-sync/restore' ||
         c.req.path.endsWith('/provider/test');
       const ct = (c.req.header('content-type') ?? '').toLowerCase();
       if (!isMultipartRoute && !isBodylessAction && !ct.includes('application/json')) {
@@ -2373,6 +2377,39 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Google Drive backfill failed';
       return c.json({ error: 'DRIVE_BACKFILL_FAILED', message: msg }, 400);
+    }
+  });
+
+  app.post('/api/drive-sync/backup-metadata', async (c) => {
+    try {
+      const result = await backupWorkspaceMetadataToDrive(c.env, fetchImpl);
+      return c.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Metadata backup failed';
+      return c.json({ error: 'DRIVE_METADATA_FAILED', message: msg }, 400);
+    }
+  });
+
+  app.post('/api/drive-sync/restore', async (c) => {
+    let offset = 0;
+    let limit = 5;
+    try {
+      const body = (await c.req.json()) as { offset?: number; limit?: number };
+      if (typeof body?.offset === 'number' && Number.isFinite(body.offset)) {
+        offset = body.offset;
+      }
+      if (typeof body?.limit === 'number' && Number.isFinite(body.limit)) {
+        limit = body.limit;
+      }
+    } catch {
+      // empty body is allowed
+    }
+    try {
+      const result = await restoreFromGoogleDrive(c.env, { offset, limit }, fetchImpl);
+      return c.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google Drive restore failed';
+      return c.json({ error: 'DRIVE_RESTORE_FAILED', message: msg }, 400);
     }
   });
 

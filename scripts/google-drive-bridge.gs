@@ -1,20 +1,19 @@
 /**
- * MultiZmail — Google Drive Archive Sync Bridge (Google Apps Script)
+ * MultiZmail — Google Drive Archive Sync & Restore Bridge (Google Apps Script)
  *
- * Setup (2 minutes, 100% Free, never expires):
+ * Setup / Update (2 minutes, 100% Free, never expires):
  * 1. Open https://script.google.com while signed into your Google account (e.g. zavigrid@gmail.com)
- * 2. Click "New project", name it "MultiZmail Drive Sync", and paste this entire file into Code.gs
- * 3. Replace PASTE_YOUR_SHARED_SECRET_HERE below with the secret generated in MultiZmail
- *    (or save it under Project Settings -> Script Properties -> SHARED_SECRET)
- * 4. Click Deploy -> New deployment -> Select type: Web app
- *    - Execute as: Me (zavigrid@gmail.com)
- *    - Who has access: Anyone  (all POST requests are protected by HMAC-SHA256 + 5-min anti-replay)
- * 5. Authorize Drive access, copy the Web App URL (https://script.google.com/macros/s/.../exec),
- *    and paste it into MultiZmail -> Settings -> Google Drive.
+ * 2. Paste this entire file into Code.gs and set FALLBACK_SHARED_SECRET (or Script Property SHARED_SECRET)
+ * 3. First time: Deploy -> New deployment -> Web app (Execute as: Me, Who has access: Anyone)
+ *    Updating existing deployment: Deploy -> Manage deployments -> Edit (pencil) -> Version: New version -> Deploy
+ *    (Updating in-place keeps your exact same /exec URL!)
  */
 
 const FALLBACK_SHARED_SECRET = 'PASTE_YOUR_SHARED_SECRET_HERE';
 const ANTI_REPLAY_WINDOW_SEC = 300; // 5 minutes
+const BACKUP_FOLDER_NAME = '_backup';
+const METADATA_FILENAME = 'workspace-meta.json';
+const MAX_RESTORE_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
 function getSharedSecret_() {
   var prop = PropertiesService.getScriptProperties().getProperty('SHARED_SECRET');
@@ -80,6 +79,11 @@ function getOrCreateFolder_(parent, name) {
   return parent.createFolder(safe);
 }
 
+function findFolder_(parent, name) {
+  var iter = parent.getFoldersByName(name);
+  return iter.hasNext() ? iter.next() : null;
+}
+
 function sanitizeFilePart_(text, maxLen) {
   var cleaned = String(text || 'no-subject')
     .replace(/[^a-zA-Z0-9._-]+/g, '_')
@@ -92,11 +96,64 @@ function fileExistsInFolder_(folder, filename) {
   return folder.getFilesByName(filename).hasNext();
 }
 
+function listAllArchives_(rootFolder) {
+  var items = [];
+  var domainIter = rootFolder.getFolders();
+  while (domainIter.hasNext()) {
+    var domainDir = domainIter.next();
+    var domainName = domainDir.getName();
+    if (domainName === BACKUP_FOLDER_NAME) continue;
+
+    var yearIter = domainDir.getFolders();
+    while (yearIter.hasNext()) {
+      var yearDir = yearIter.next();
+      var monthIter = yearDir.getFolders();
+      while (monthIter.hasNext()) {
+        var monthDir = monthIter.next();
+        var dirIter = monthDir.getFolders();
+        while (dirIter.hasNext()) {
+          var leafDir = dirIter.next();
+          var dirName = leafDir.getName();
+          if (dirName !== 'inbound' && dirName !== 'outbound') continue;
+
+          var filesByName = {};
+          var fileIter = leafDir.getFiles();
+          while (fileIter.hasNext()) {
+            var f = fileIter.next();
+            filesByName[f.getName()] = f;
+          }
+
+          var names = Object.keys(filesByName);
+          for (var i = 0; i < names.length; i++) {
+            var fname = names[i];
+            if (fname.slice(-5) !== '.json') continue;
+            var prefix = fname.slice(0, -5);
+            var emlFile = filesByName[prefix + '.eml'] || null;
+            items.push({
+              jsonFileId: filesByName[fname].getId(),
+              emlFileId: emlFile ? emlFile.getId() : null,
+              folderId: leafDir.getId(),
+              prefix: prefix,
+              domain: domainName,
+              direction: dirName,
+            });
+          }
+        }
+      }
+    }
+  }
+  items.sort(function (a, b) {
+    return a.prefix < b.prefix ? -1 : a.prefix > b.prefix ? 1 : 0;
+  });
+  return items;
+}
+
 function doGet() {
   return jsonOut_({
     ok: true,
     service: 'MultiZmail Google Drive Bridge',
-    hint: 'Send signed POST requests from MultiZmail Cloud Worker.',
+    version: 2,
+    capabilities: ['ping', 'archive_email', 'backup_metadata', 'get_metadata', 'list_archives', 'get_archive'],
   });
 }
 
@@ -208,6 +265,129 @@ function doPost(e) {
         rootFolderUrl: root.getUrl(),
         folderUrl: dirFolder.getUrl(),
         emlFileId: emlFileId,
+      });
+    }
+
+    if (action === 'backup_metadata') {
+      var metaCanonical = body.auth.timestamp + '.backup_metadata.' + rootFolderName;
+      var metaCheck = verifyHmac_(body.auth, metaCanonical);
+      if (!metaCheck.ok) return jsonOut_(metaCheck);
+
+      var rootM = getOrCreateFolder_(DriveApp.getRootFolder(), rootFolderName);
+      var backupDir = getOrCreateFolder_(rootM, BACKUP_FOLDER_NAME);
+      var content = JSON.stringify(body.snapshot || {}, null, 2);
+      var existingMeta = backupDir.getFilesByName(METADATA_FILENAME);
+      var metaFile;
+      if (existingMeta.hasNext()) {
+        metaFile = existingMeta.next();
+        metaFile.setContent(content);
+      } else {
+        metaFile = backupDir.createFile(METADATA_FILENAME, content, MimeType.PLAIN_TEXT);
+      }
+
+      return jsonOut_({
+        ok: true,
+        rootFolderUrl: rootM.getUrl(),
+        fileUrl: metaFile.getUrl(),
+      });
+    }
+
+    if (action === 'get_metadata') {
+      var gmCanonical = body.auth.timestamp + '.get_metadata.' + rootFolderName;
+      var gmCheck = verifyHmac_(body.auth, gmCanonical);
+      if (!gmCheck.ok) return jsonOut_(gmCheck);
+
+      var rootGM = findFolder_(DriveApp.getRootFolder(), rootFolderName);
+      if (!rootGM) return jsonOut_({ ok: true, found: false, snapshot: null });
+      var bDir = findFolder_(rootGM, BACKUP_FOLDER_NAME);
+      if (!bDir) return jsonOut_({ ok: true, found: false, snapshot: null });
+      var mIter = bDir.getFilesByName(METADATA_FILENAME);
+      if (!mIter.hasNext()) return jsonOut_({ ok: true, found: false, snapshot: null });
+
+      var rawMeta = mIter.next().getBlob().getDataAsString('UTF-8');
+      return jsonOut_({
+        ok: true,
+        found: true,
+        snapshot: JSON.parse(rawMeta),
+      });
+    }
+
+    if (action === 'list_archives') {
+      var listCanonical = body.auth.timestamp + '.list_archives.' + rootFolderName;
+      var listCheck = verifyHmac_(body.auth, listCanonical);
+      if (!listCheck.ok) return jsonOut_(listCheck);
+
+      var rootL = findFolder_(DriveApp.getRootFolder(), rootFolderName);
+      if (!rootL) {
+        return jsonOut_({ ok: true, total: 0, items: [], remaining: 0 });
+      }
+
+      var all = listAllArchives_(rootL);
+      var offset = Math.max(0, Number(body.offset) || 0);
+      var limit = Math.max(1, Math.min(20, Number(body.limit) || 5));
+      var slice = all.slice(offset, offset + limit);
+      var remaining = Math.max(0, all.length - (offset + slice.length));
+
+      return jsonOut_({
+        ok: true,
+        total: all.length,
+        items: slice,
+        remaining: remaining,
+      });
+    }
+
+    if (action === 'get_archive') {
+      var jsonFileId = String(body.jsonFileId || '');
+      var gaCanonical = body.auth.timestamp + '.get_archive.' + jsonFileId;
+      var gaCheck = verifyHmac_(body.auth, gaCanonical);
+      if (!gaCheck.ok) return jsonOut_(gaCheck);
+      if (!jsonFileId) return jsonOut_({ ok: false, error: 'Missing jsonFileId' });
+
+      var jsonFile = DriveApp.getFileById(jsonFileId);
+      var metadata = JSON.parse(jsonFile.getBlob().getDataAsString('UTF-8'));
+
+      var emlBase64 = null;
+      if (body.emlFileId) {
+        try {
+          var emlFile = DriveApp.getFileById(String(body.emlFileId));
+          if (emlFile.getSize() <= MAX_RESTORE_ATTACHMENT_BYTES) {
+            emlBase64 = Utilities.base64Encode(emlFile.getBlob().getBytes());
+          }
+        } catch (_emlErr) {}
+      }
+
+      var restoredAtts = [];
+      if (body.folderId && metadata && metadata.messageId) {
+        try {
+          var leaf = DriveApp.getFolderById(String(body.folderId));
+          var attSub = findFolder_(leaf, 'attachments');
+          if (attSub) {
+            var shortPrefix = String(metadata.messageId).replace(/^msg_/, '').slice(0, 8) + '_';
+            var attIter = attSub.getFiles();
+            var totalBytes = 0;
+            while (attIter.hasNext()) {
+              var af = attIter.next();
+              var afName = af.getName();
+              if (afName.indexOf(shortPrefix) !== 0) continue;
+              var afSize = af.getSize();
+              if (totalBytes + afSize > MAX_RESTORE_ATTACHMENT_BYTES) continue;
+              totalBytes += afSize;
+              restoredAtts.push({
+                filename: afName.slice(shortPrefix.length) || afName,
+                mimeType: af.getMimeType() || 'application/octet-stream',
+                sizeBytes: afSize,
+                contentBase64: Utilities.base64Encode(af.getBlob().getBytes()),
+              });
+            }
+          }
+        } catch (_attErr) {}
+      }
+
+      return jsonOut_({
+        ok: true,
+        metadata: metadata,
+        emlBase64: emlBase64,
+        attachments: restoredAtts,
       });
     }
 

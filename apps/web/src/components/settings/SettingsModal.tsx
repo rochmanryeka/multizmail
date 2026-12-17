@@ -4,6 +4,8 @@ import {
   Building2,
   CheckCircle2,
   Copy,
+  DatabaseBackup,
+  Download,
   ExternalLink,
   Globe,
   HardDrive,
@@ -337,6 +339,79 @@ export function SettingsModal(props: SettingsModalProps) {
           res.attempted === 0
             ? 'All matching emails are already synced to Google Drive.'
             : `Synced ${res.synced} email(s) to Google Drive. Remaining pending: ${res.remainingPending}.`,
+        );
+      }
+    } catch (err) {
+      showError(err);
+    } finally {
+      setDriveBusy(false);
+    }
+  };
+
+  const handleBackupDriveMetadata = async () => {
+    setDriveBusy(true);
+    try {
+      const res = await api.backupDriveMetadata();
+      const fresh = await api.getDriveSync();
+      setDriveSummary(fresh);
+      showStatus(
+        `Metadata backed up to Drive (${res.businessesCount} business(es), ${res.identitiesCount} identity(ies), ${res.labelsCount} label(s), ${res.threadsCount} thread state(s)).`,
+      );
+    } catch (err) {
+      showError(err);
+    } finally {
+      setDriveBusy(false);
+    }
+  };
+
+  const handleRestoreFromDrive = async () => {
+    if (
+      !window.confirm(
+        'Restore missing emails, attachments, businesses, labels, and folder/star states from Google Drive? Existing emails will NOT be duplicated or deleted.',
+      )
+    ) {
+      return;
+    }
+    setDriveBusy(true);
+    setErrorMsg(null);
+    let offset: number | null = 0;
+    let totalBiz = 0;
+    let totalIds = 0;
+    let totalLabels = 0;
+    let totalRestored = 0;
+    let totalSkipped = 0;
+    let totalFailed = 0;
+    let firstError = '';
+    try {
+      let guard = 0;
+      while (offset !== null && guard < 100) {
+        guard += 1;
+        setStatusMsg(
+          `Restoring from Google Drive... (batch ${guard}, restored ${totalRestored}, skipped ${totalSkipped})`,
+        );
+        const batch = await api.restoreFromDrive(offset, 5);
+        totalBiz += batch.businessesRestored;
+        totalIds += batch.identitiesRestored;
+        totalLabels += batch.labelsRestored;
+        totalRestored += batch.messagesRestored;
+        totalSkipped += batch.messagesSkipped;
+        totalFailed += batch.messagesFailed;
+        if (!firstError && batch.errors[0]) firstError = batch.errors[0];
+        offset = batch.nextOffset;
+      }
+
+      const fresh = await api.getDriveSync();
+      setDriveSummary(fresh);
+      onRefreshData();
+
+      if (totalFailed > 0 && firstError) {
+        setErrorMsg(
+          `Restored ${totalRestored} email(s), skipped ${totalSkipped} existing, failed ${totalFailed}: ${firstError}`,
+        );
+        setStatusMsg(null);
+      } else {
+        showStatus(
+          `Restore complete! Restored ${totalRestored} email(s), ${totalBiz} business(es), ${totalIds} identity(ies), ${totalLabels} label(s); skipped ${totalSkipped} already-existing email(s).`,
         );
       }
     } catch (err) {
@@ -1223,6 +1298,26 @@ export function SettingsModal(props: SettingsModalProps) {
                     <RefreshCw className="h-3.5 w-3.5" />
                     <span>Sync Pending Now</span>
                   </button>
+                  <button
+                    type="button"
+                    disabled={driveBusy || !driveSummary?.configured}
+                    onClick={() => void handleBackupDriveMetadata()}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-elevated)] disabled:opacity-50 cursor-pointer"
+                    title="Backup businesses, identities, labels, and folder/star/read states (no secrets)"
+                  >
+                    <DatabaseBackup className="h-3.5 w-3.5" />
+                    <span>Backup Metadata</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={driveBusy || !driveSummary?.configured}
+                    onClick={() => void handleRestoreFromDrive()}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--accent)]/40 bg-[var(--accent)]/10 px-3 py-1.5 text-[12px] font-medium text-[var(--accent)] hover:bg-[var(--accent)]/15 disabled:opacity-50 cursor-pointer"
+                    title="Safely merge missing emails, attachments, and metadata from Google Drive without duplicating existing data"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Restore from Drive</span>
+                  </button>
                   {driveSummary?.configured && (
                     <button
                       type="button"
@@ -1257,11 +1352,16 @@ export function SettingsModal(props: SettingsModalProps) {
                     Click <strong>Deploy → New deployment → Web app</strong> (Execute as:{' '}
                     <strong>Me</strong>, Who has access: <strong>Anyone</strong>), authorize Drive,
                     copy the <code className="font-mono">/exec</code> URL here, then click{' '}
-                    <strong>Save Drive Sync</strong> and <strong>Test Connection</strong>.
+                    <strong>Save Drive Sync</strong> and <strong>Test Connection</strong>.{' '}
+                    <em>
+                      (When updating an existing script to v2 for Restore & Metadata, use{' '}
+                      <strong>Deploy → Manage deployments → Edit → New version</strong> to keep the
+                      same URL.)
+                    </em>
                   </li>
                 </ol>
                 <div className="pt-1 font-mono text-[11px] text-[var(--ink-muted)]">
-                  Drive layout: {driveRootFolder || 'MultiZmail Archive'}/&lt;domain&gt;/&lt;YYYY&gt;/&lt;MM&gt;/inbound|outbound/ (.eml + .json + attachments/)
+                  Drive layout: {driveRootFolder || 'MultiZmail Archive'}/&lt;domain&gt;/&lt;YYYY&gt;/&lt;MM&gt;/inbound|outbound/ + _backup/workspace-meta.json
                 </div>
               </div>
             </div>

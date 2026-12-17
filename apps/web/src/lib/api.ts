@@ -8,6 +8,8 @@ import type {
   ContactDTO,
   DnsCheckResult,
   DraftDTO,
+  DriveMetadataBackupResponse,
+  DriveRestoreResponse,
   DriveSyncBackfillResponse,
   DriveSyncConfigSummaryDTO,
   DriveSyncTestResponse,
@@ -266,6 +268,15 @@ export const api = {
     request<DriveSyncBackfillResponse>('/api/drive-sync/backfill', {
       method: 'POST',
       body: JSON.stringify({ limit }),
+    }),
+  backupDriveMetadata: () =>
+    request<DriveMetadataBackupResponse>('/api/drive-sync/backup-metadata', {
+      method: 'POST',
+    }),
+  restoreFromDrive: (offset = 0, limit = 5) =>
+    request<DriveRestoreResponse>('/api/drive-sync/restore', {
+      method: 'POST',
+      body: JSON.stringify({ offset, limit }),
     }),
 };
 

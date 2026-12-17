@@ -297,3 +297,26 @@ export interface DriveSyncBackfillResponse {
   remainingPending: number;
   errors: string[];
 }
+
+export interface DriveMetadataBackupResponse {
+  ok: boolean;
+  businessesCount: number;
+  identitiesCount: number;
+  labelsCount: number;
+  threadsCount: number;
+  fileUrl: string | null;
+  backedUpAt: string;
+}
+
+export interface DriveRestoreResponse {
+  businessesRestored: number;
+  identitiesRestored: number;
+  labelsRestored: number;
+  messagesScanned: number;
+  messagesRestored: number;
+  messagesSkipped: number;
+  messagesFailed: number;
+  remainingFiles: number;
+  nextOffset: number | null;
+  errors: string[];
+}

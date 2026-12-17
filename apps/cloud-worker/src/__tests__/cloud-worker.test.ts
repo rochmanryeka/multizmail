@@ -1036,7 +1036,7 @@ describe('Full-Cloud Cloudflare Worker (Free Tier D1 + HTTP Relays)', () => {
     expect(bfJson.failed).toBe(0);
 
     // Verify archived payload has .eml base64, metadata JSON, attachment, and HMAC signature
-    const archivePayload = drivePosts[drivePosts.length - 1] as {
+    const archivePayload = drivePosts.find((p) => p.action === 'archive_email') as {
       action: string;
       domain: string;
       direction: string;
@@ -1044,6 +1044,7 @@ describe('Full-Cloud Cloudflare Worker (Free Tier D1 + HTTP Relays)', () => {
       auth: { timestamp: number; signature: string };
       attachments: Array<{ filename: string }>;
     };
+    expect(archivePayload).toBeTruthy();
     expect(archivePayload.action).toBe('archive_email');
     expect(archivePayload.domain).toBe('zavgrid.com');
     expect(archivePayload.direction).toBe('inbound');
@@ -1062,5 +1063,296 @@ describe('Full-Cloud Cloudflare Worker (Free Tier D1 + HTTP Relays)', () => {
     const bfAgainJson = (await bfAgain.json()) as { attempted: number; remainingPending: number };
     expect(bfAgainJson.attempted).toBe(0);
     expect(bfAgainJson.remainingPending).toBe(0);
+  });
+
+  it('backs up workspace metadata (without secrets) and restores deleted emails, labels & thread states from Google Drive without duplicates', async () => {
+    let savedSnapshot: unknown = null;
+    const archivedFiles: Array<{
+      jsonFileId: string;
+      emlFileId: string;
+      folderId: string;
+      prefix: string;
+      domain: string;
+      direction: 'inbound' | 'outbound';
+      metadata: unknown;
+      emlBase64: string | null;
+      attachments: unknown[];
+    }> = [];
+    let lastAction: Record<string, unknown> = {};
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === 'https://script.google.com/macros/s/AKfycbRestoreTest999/exec') {
+        lastAction = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://script.googleusercontent.com/macros/echo?k=restore' },
+        });
+      }
+      if (url.startsWith('https://script.googleusercontent.com/macros/echo')) {
+        if (lastAction.action === 'archive_email') {
+          const id = `file_${archivedFiles.length + 1}`;
+          archivedFiles.push({
+            jsonFileId: `${id}_json`,
+            emlFileId: `${id}_eml`,
+            folderId: 'leaf_folder_1',
+            prefix: `2026-12-17_${id}`,
+            domain: String(lastAction.domain),
+            direction: lastAction.direction === 'outbound' ? 'outbound' : 'inbound',
+            metadata: lastAction.metadata,
+            emlBase64: (lastAction.emlBase64 as string | null) ?? null,
+            attachments: (lastAction.attachments as unknown[]) ?? [],
+          });
+          return new Response(
+            JSON.stringify({ ok: true, rootFolderUrl: 'https://drive.google.com/root', emlFileId: `${id}_eml` }),
+            { status: 200 },
+          );
+        }
+        if (lastAction.action === 'backup_metadata') {
+          savedSnapshot = lastAction.snapshot;
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              rootFolderUrl: 'https://drive.google.com/root',
+              fileUrl: 'https://drive.google.com/file/workspace-meta',
+            }),
+            { status: 200 },
+          );
+        }
+        if (lastAction.action === 'get_metadata') {
+          return new Response(
+            JSON.stringify({ ok: true, found: Boolean(savedSnapshot), snapshot: savedSnapshot }),
+            { status: 200 },
+          );
+        }
+        if (lastAction.action === 'list_archives') {
+          const offset = Number(lastAction.offset ?? 0);
+          const limit = Number(lastAction.limit ?? 5);
+          const slice = archivedFiles.slice(offset, offset + limit).map((f) => ({
+            jsonFileId: f.jsonFileId,
+            emlFileId: f.emlFileId,
+            folderId: f.folderId,
+            prefix: f.prefix,
+            domain: f.domain,
+            direction: f.direction,
+          }));
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              total: archivedFiles.length,
+              items: slice,
+              remaining: Math.max(0, archivedFiles.length - (offset + slice.length)),
+            }),
+            { status: 200 },
+          );
+        }
+        if (lastAction.action === 'get_archive') {
+          const hit = archivedFiles.find((f) => f.jsonFileId === lastAction.jsonFileId);
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              metadata: hit?.metadata,
+              emlBase64: hit?.emlBase64,
+              attachments: hit?.attachments ?? [],
+            }),
+            { status: 200 },
+          );
+        }
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const app = createCloudApp(mockFetch);
+    const cookie = await loginAndGetCookie(app);
+
+    // Configure Drive sync
+    await app.fetch(
+      new Request('https://mail.example.com/api/drive-sync', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          enabled: true,
+          webhookUrl: 'https://script.google.com/macros/s/AKfycbRestoreTest999/exec',
+          secretToken: 'restore-secret-key-9876543210',
+          rootFolderName: 'MultiZmail Archive',
+          syncInbound: true,
+          syncOutbound: true,
+        }),
+      }),
+      env,
+    );
+
+    // Create business, provider (with secret), label, and ingest 2 emails
+    const bizRes = await app.fetch(
+      new Request('https://mail.example.com/api/businesses', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          name: 'Zavi Grid',
+          domain: 'zavgrid.com',
+          color: '#2563EB',
+          defaultIdentity: { email: 'hello@zavgrid.com', displayName: 'Zavi', isDefault: true },
+          provider: { providerType: 'brevo', apiKey: 'SUPER_SECRET_NEVER_IN_DRIVE', dkimSelector: 'brevo1' },
+        }),
+      }),
+      env,
+    );
+    const biz = (await bizRes.json()) as { id: string };
+
+    const lblRes = await app.fetch(
+      new Request('https://mail.example.com/api/labels', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({ name: 'VIP Client', color: '#DC2626', businessId: biz.id }),
+      }),
+      env,
+    );
+    const lbl = (await lblRes.json()) as { id: string };
+
+    const eml1 = [
+      'From: Alice <alice@vip.io>',
+      'To: hello@zavgrid.com',
+      'Subject: Contract Signed',
+      'Date: Thu, 17 Dec 2026 08:00:00 +0000',
+      'Message-ID: <vip-1@vip.io>',
+      'Content-Type: text/plain; charset=utf-8',
+      '',
+      'Signed contract body.',
+    ].join('\r\n');
+    const eml2 = [
+      'From: Bob <bob@partner.io>',
+      'To: hello@zavgrid.com',
+      'Subject: Keep Me',
+      'Date: Thu, 17 Dec 2026 08:30:00 +0000',
+      'Message-ID: <keep-2@partner.io>',
+      'Content-Type: text/plain; charset=utf-8',
+      '',
+      'Existing message that stays in DB.',
+    ].join('\r\n');
+
+    const m1 = await handleCloudInboundEmail(
+      makeIncomingEmail(eml1, 'alice@vip.io', 'hello@zavgrid.com'),
+      env,
+    );
+    const m2 = await handleCloudInboundEmail(
+      makeIncomingEmail(eml2, 'bob@partner.io', 'hello@zavgrid.com'),
+      env,
+    );
+
+    // Star, archive, and label thread 1
+    await app.fetch(
+      new Request('https://mail.example.com/api/threads/bulk', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({ threadIds: [m1.threadId], action: 'star' }),
+      }),
+      env,
+    );
+    await app.fetch(
+      new Request('https://mail.example.com/api/threads/bulk', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({ threadIds: [m1.threadId], action: 'archive' }),
+      }),
+      env,
+    );
+    await app.fetch(
+      new Request('https://mail.example.com/api/threads/bulk', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({ threadIds: [m1.threadId], action: 'add_label', labelId: lbl.id }),
+      }),
+      env,
+    );
+
+    // Backfill both emails + backup metadata snapshot
+    const bf = await app.fetch(
+      new Request('https://mail.example.com/api/drive-sync/backfill', {
+        method: 'POST',
+        headers: { cookie },
+      }),
+      env,
+    );
+    expect(bf.status).toBe(200);
+    expect(archivedFiles).toHaveLength(2);
+
+    const metaRes = await app.fetch(
+      new Request('https://mail.example.com/api/drive-sync/backup-metadata', {
+        method: 'POST',
+        headers: { cookie },
+      }),
+      env,
+    );
+    expect(metaRes.status).toBe(200);
+    expect(JSON.stringify(savedSnapshot)).not.toContain('SUPER_SECRET_NEVER_IN_DRIVE');
+
+    // Permanently delete thread 1 AND label, while keeping thread 2 intact
+    await app.fetch(
+      new Request('https://mail.example.com/api/threads/bulk', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({ threadIds: [m1.threadId], action: 'delete_forever' }),
+      }),
+      env,
+    );
+    await app.fetch(
+      new Request(`https://mail.example.com/api/labels/${lbl.id}`, {
+        method: 'DELETE',
+        headers: { cookie },
+      }),
+      env,
+    );
+
+    // Restore from Google Drive -> restores m1 + VIP label + archive/star state, skips existing m2!
+    const restoreRes = await app.fetch(
+      new Request('https://mail.example.com/api/drive-sync/restore', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({ offset: 0, limit: 10 }),
+      }),
+      env,
+    );
+    expect(restoreRes.status).toBe(200);
+    const restoreJson = (await restoreRes.json()) as {
+      labelsRestored: number;
+      messagesRestored: number;
+      messagesSkipped: number;
+      messagesFailed: number;
+    };
+    expect(restoreJson.labelsRestored).toBe(1);
+    expect(restoreJson.messagesRestored).toBe(1);
+    expect(restoreJson.messagesSkipped).toBe(1);
+    expect(restoreJson.messagesFailed).toBe(0);
+
+    // Verify restored thread 1 has archive folder, is_starred=1, and VIP label back
+    const restoredThr = sqliteDb
+      .prepare(`SELECT id, folder, is_starred FROM threads WHERE subject = 'Contract Signed'`)
+      .get() as { id: string; folder: string; is_starred: number };
+    expect(restoredThr.folder).toBe('archive');
+    expect(restoredThr.is_starred).toBe(1);
+    const restoredLbl = sqliteDb
+      .prepare(`SELECT label_id FROM thread_labels WHERE thread_id = ?`)
+      .get(restoredThr.id) as { label_id: string };
+    expect(restoredLbl.label_id).toBe(lbl.id);
+
+    // Verify existing m2 is untouched and total messages == 2 (zero duplicates!)
+    const totalMsgs = sqliteDb.prepare(`SELECT COUNT(*) AS c FROM messages`).get() as { c: number };
+    expect(totalMsgs.c).toBe(2);
+    expect(sqliteDb.prepare(`SELECT id FROM messages WHERE id = ?`).get(m2.messageId)).toBeTruthy();
+
+    // Running restore AGAIN is 100% idempotent (0 restored, 2 skipped)
+    const restoreAgain = await app.fetch(
+      new Request('https://mail.example.com/api/drive-sync/restore', {
+        method: 'POST',
+        headers: { cookie },
+      }),
+      env,
+    );
+    const againJson = (await restoreAgain.json()) as {
+      messagesRestored: number;
+      messagesSkipped: number;
+    };
+    expect(againJson.messagesRestored).toBe(0);
+    expect(againJson.messagesSkipped).toBe(2);
   });
 });

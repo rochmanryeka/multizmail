@@ -1,20 +1,35 @@
+import PostalMime from 'postal-mime';
 import {
   stripHeaderCrlf,
   validateGoogleAppsScriptUrl,
   validateSafeHttpsUrl,
   type AuthResults,
+  type DriveMetadataBackupResponse,
+  type DriveRestoreResponse,
   type DriveSyncBackfillResponse,
   type DriveSyncConfigSummaryDTO,
   type DriveSyncTestResponse,
   type EmailAddress,
+  type MailFolder,
   type StorageMode,
   type UpsertDriveSyncConfigInput,
 } from '@multibiz/shared';
-import { encodeBytesToBase64, getBlob } from './blobs.js';
+import {
+  decodeBase64ToBytes,
+  deleteBlob,
+  encodeBytesToBase64,
+  getBlob,
+  putBlob,
+} from './blobs.js';
 import { decryptJson, encryptJson } from './crypto.js';
 import { formatAddr } from './outbound.js';
-import { sanitizeFilename } from './threading.js';
-import type { CloudEnv } from './types.js';
+import {
+  cleanMessageId,
+  recalculateThreadStatsD1,
+  resolveOrCreateThreadD1,
+  sanitizeFilename,
+} from './threading.js';
+import { SYSTEM_UNASSIGNED_BUSINESS_ID, type CloudEnv } from './types.js';
 
 const SETTING_KEY = 'google_drive_sync';
 const DRIVE_FETCH_TIMEOUT_MS = 25_000;
@@ -216,8 +231,90 @@ interface BridgeResponseJson {
   message?: string;
   folderUrl?: string;
   rootFolderUrl?: string;
+  fileUrl?: string;
   emlFileId?: string;
   accountEmail?: string;
+  found?: boolean;
+  snapshot?: WorkspaceMetadataSnapshot | null;
+  total?: number;
+  remaining?: number;
+  items?: Array<{
+    jsonFileId: string;
+    emlFileId: string | null;
+    folderId: string;
+    prefix: string;
+    domain: string;
+    direction: 'inbound' | 'outbound';
+  }>;
+  metadata?: ArchivedMessageMetadata;
+  emlBase64?: string | null;
+  attachments?: Array<{
+    filename: string;
+    mimeType: string;
+    sizeBytes: number;
+    contentBase64: string;
+  }>;
+}
+
+interface WorkspaceMetadataSnapshot {
+  version: number;
+  backedUpAt: string;
+  businesses: Array<{
+    id: string;
+    name: string;
+    slug: string;
+    domain: string;
+    color: string;
+    isActive: boolean;
+  }>;
+  identities: Array<{
+    id: string;
+    businessId: string;
+    businessDomain?: string;
+    email: string;
+    displayName: string;
+    replyTo: string | null;
+    signatureHtml: string;
+    signatureText: string;
+    isDefault: boolean;
+  }>;
+  labels: Array<{
+    id: string;
+    businessId: string | null;
+    name: string;
+    color: string;
+  }>;
+  threadStates: Array<{
+    id: string;
+    businessId: string;
+    folder: MailFolder;
+    isStarred: boolean;
+    labelIds: string[];
+  }>;
+  messageStates: Array<{
+    id: string;
+    threadId: string;
+    isRead: boolean;
+    isStarred: boolean;
+  }>;
+}
+
+interface ArchivedMessageMetadata {
+  messageId?: string;
+  threadId?: string;
+  businessName?: string;
+  businessDomain?: string;
+  direction?: 'inbound' | 'outbound';
+  rfcMessageId?: string | null;
+  from?: EmailAddress;
+  to?: EmailAddress[];
+  cc?: EmailAddress[];
+  bcc?: EmailAddress[];
+  subject?: string;
+  snippet?: string;
+  bodyText?: string;
+  authResults?: AuthResults;
+  sentAt?: string;
 }
 
 /**
@@ -646,11 +743,742 @@ export async function syncPendingMessagesToDrive(
      WHERE m.${dirFilter} AND (l.message_id IS NULL OR l.status = 'failed')`,
   ).first<{ total: number }>();
 
+  // Opportunistically refresh workspace metadata snapshot alongside backfill
+  if (synced > 0) {
+    await backupWorkspaceMetadataToDrive(env, fetchImpl).catch(() => {});
+  }
+
   return {
     attempted: rows.length,
     synced,
     failed,
     remainingPending: remainingRow?.total ?? 0,
+    errors,
+  };
+}
+
+/**
+ * Backs up non-secret workspace metadata (businesses, identities, labels, and thread/message
+ * folder/star/read/label states) to `_backup/workspace-meta.json` in Google Drive.
+ * Never exports outbound API keys or passwords.
+ */
+export async function backupWorkspaceMetadataToDrive(
+  env: CloudEnv,
+  fetchImpl: typeof fetch = fetch,
+): Promise<DriveMetadataBackupResponse> {
+  const cfg = await loadDriveSyncConfig(env);
+  if (!cfg) {
+    throw new Error('Save your Google Drive Sync configuration first');
+  }
+
+  const [bizRes, idRes, lblRes, thrRes, tlRes, msgRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT id, name, slug, domain, color, is_active FROM businesses WHERE is_system = 0 ORDER BY created_at ASC`,
+    ).all<{
+      id: string;
+      name: string;
+      slug: string;
+      domain: string;
+      color: string;
+      is_active: number;
+    }>(),
+    env.DB.prepare(
+      `SELECT i.id, i.business_id, b.domain AS business_domain, i.email, i.display_name,
+              i.reply_to, i.signature_html, i.signature_text, i.is_default
+       FROM identities i
+       JOIN businesses b ON b.id = i.business_id
+       ORDER BY i.created_at ASC`,
+    ).all<{
+      id: string;
+      business_id: string;
+      business_domain: string;
+      email: string;
+      display_name: string;
+      reply_to: string | null;
+      signature_html: string;
+      signature_text: string;
+      is_default: number;
+    }>(),
+    env.DB.prepare(`SELECT id, business_id, name, color FROM labels ORDER BY created_at ASC`).all<{
+      id: string;
+      business_id: string | null;
+      name: string;
+      color: string;
+    }>(),
+    env.DB.prepare(
+      `SELECT id, business_id, folder, is_starred FROM threads ORDER BY last_message_at DESC LIMIT 5000`,
+    ).all<{
+      id: string;
+      business_id: string;
+      folder: MailFolder;
+      is_starred: number;
+    }>(),
+    env.DB.prepare(`SELECT thread_id, label_id FROM thread_labels`).all<{
+      thread_id: string;
+      label_id: string;
+    }>(),
+    env.DB.prepare(
+      `SELECT id, thread_id, is_read, is_starred FROM messages ORDER BY sent_at DESC LIMIT 10000`,
+    ).all<{
+      id: string;
+      thread_id: string;
+      is_read: number;
+      is_starred: number;
+    }>(),
+  ]);
+
+  const labelsByThread = new Map<string, string[]>();
+  for (const tl of tlRes.results ?? []) {
+    const arr = labelsByThread.get(tl.thread_id) ?? [];
+    arr.push(tl.label_id);
+    labelsByThread.set(tl.thread_id, arr);
+  }
+
+  const backedUpAt = new Date().toISOString();
+  const snapshot: WorkspaceMetadataSnapshot = {
+    version: 1,
+    backedUpAt,
+    businesses: (bizRes.results ?? []).map((b) => ({
+      id: b.id,
+      name: b.name,
+      slug: b.slug,
+      domain: b.domain,
+      color: b.color,
+      isActive: b.is_active === 1,
+    })),
+    identities: (idRes.results ?? []).map((i) => ({
+      id: i.id,
+      businessId: i.business_id,
+      businessDomain: i.business_domain,
+      email: i.email,
+      displayName: i.display_name,
+      replyTo: i.reply_to,
+      signatureHtml: i.signature_html,
+      signatureText: i.signature_text,
+      isDefault: i.is_default === 1,
+    })),
+    labels: (lblRes.results ?? []).map((l) => ({
+      id: l.id,
+      businessId: l.business_id,
+      name: l.name,
+      color: l.color,
+    })),
+    threadStates: (thrRes.results ?? []).map((t) => ({
+      id: t.id,
+      businessId: t.business_id,
+      folder: t.folder,
+      isStarred: t.is_starred === 1,
+      labelIds: labelsByThread.get(t.id) ?? [],
+    })),
+    messageStates: (msgRes.results ?? []).map((m) => ({
+      id: m.id,
+      threadId: m.thread_id,
+      isRead: m.is_read === 1,
+      isStarred: m.is_starred === 1,
+    })),
+  };
+
+  const timestamp = Math.floor(Date.now() / 1000);
+  const signature = await signBridgeMessage(
+    cfg.secretToken,
+    `${timestamp}.backup_metadata.${cfg.rootFolderName}`,
+  );
+
+  const res = await postToAppsScriptBridge(
+    cfg.webhookUrl,
+    {
+      action: 'backup_metadata',
+      auth: { timestamp, signature },
+      rootFolderName: cfg.rootFolderName,
+      snapshot,
+    },
+    fetchImpl,
+  );
+
+  await persistDriveSyncConfig(env, {
+    ...cfg,
+    driveFolderUrl: res.rootFolderUrl || cfg.driveFolderUrl || null,
+    lastSyncAt: backedUpAt,
+    lastError: null,
+  });
+
+  return {
+    ok: true,
+    businessesCount: snapshot.businesses.length,
+    identitiesCount: snapshot.identities.length,
+    labelsCount: snapshot.labels.length,
+    threadsCount: snapshot.threadStates.length,
+    fileUrl: res.fileUrl ?? null,
+    backedUpAt,
+  };
+}
+
+const VALID_FOLDERS = new Set<MailFolder>(['inbox', 'sent', 'archive', 'spam', 'trash']);
+
+function parseRefsHeader(val: string | undefined): string[] {
+  if (!val) return [];
+  const matches = val.match(/<[^>]+>/g);
+  if (matches && matches.length > 0) return matches.map((m) => m.toLowerCase());
+  return val
+    .split(/\s+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/**
+ * Safely merges archived emails, attachments, and workspace metadata from Google Drive back
+ * into D1. Strictly idempotent: checks existing message IDs and (business_id, rfc_message_id)
+ * before inserting so existing emails are NEVER duplicated or overwritten.
+ */
+export async function restoreFromGoogleDrive(
+  env: CloudEnv,
+  options: { offset?: number; limit?: number } = {},
+  fetchImpl: typeof fetch = fetch,
+): Promise<DriveRestoreResponse> {
+  const cfg = await loadDriveSyncConfig(env);
+  if (!cfg) {
+    throw new Error('Save your Google Drive Sync configuration first');
+  }
+
+  const offset = Math.max(0, Math.floor(options.offset ?? 0));
+  const limit = Math.max(1, Math.min(10, Math.floor(options.limit ?? 5)));
+
+  let businessesRestored = 0;
+  let identitiesRestored = 0;
+  let labelsRestored = 0;
+  let messagesScanned = 0;
+  let messagesRestored = 0;
+  let messagesSkipped = 0;
+  let messagesFailed = 0;
+  const errors: string[] = [];
+
+  // 1. Fetch workspace metadata snapshot (for restoring businesses/identities/labels & message/thread states)
+  let snapshot: WorkspaceMetadataSnapshot | null = null;
+  try {
+    const gmTs = Math.floor(Date.now() / 1000);
+    const gmSig = await signBridgeMessage(
+      cfg.secretToken,
+      `${gmTs}.get_metadata.${cfg.rootFolderName}`,
+    );
+    const gmRes = await postToAppsScriptBridge(
+      cfg.webhookUrl,
+      {
+        action: 'get_metadata',
+        auth: { timestamp: gmTs, signature: gmSig },
+        rootFolderName: cfg.rootFolderName,
+      },
+      fetchImpl,
+    );
+    if (gmRes.found && gmRes.snapshot) {
+      snapshot = gmRes.snapshot;
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to read Drive metadata';
+    if (msg.includes('Unsupported action')) {
+      throw new Error(
+        'Your Google Apps Script deployment is still on v1. Paste the updated scripts/google-drive-bridge.gs and deploy a New version in Manage deployments.',
+      );
+    }
+    errors.push(msg);
+  }
+
+  // Merge missing businesses, identities, and labels only on the first batch (offset === 0)
+  const bizIdRemap = new Map<string, string>();
+  if (snapshot && offset === 0) {
+    for (const b of snapshot.businesses ?? []) {
+      const existing = await env.DB.prepare(
+        `SELECT id FROM businesses WHERE id = ? OR LOWER(domain) = ? OR LOWER(slug) = ? LIMIT 1`,
+      )
+        .bind(b.id, b.domain.toLowerCase(), b.slug.toLowerCase())
+        .first<{ id: string }>();
+
+      if (existing) {
+        bizIdRemap.set(b.id, existing.id);
+      } else {
+        await env.DB.prepare(
+          `INSERT OR IGNORE INTO businesses (id, name, slug, domain, color, is_active, is_system)
+           VALUES (?, ?, ?, ?, ?, ?, 0)`,
+        )
+          .bind(b.id, b.name, b.slug, b.domain.toLowerCase(), b.color || '#2563EB', b.isActive ? 1 : 0)
+          .run();
+        bizIdRemap.set(b.id, b.id);
+        businessesRestored += 1;
+      }
+    }
+
+    for (const i of snapshot.identities ?? []) {
+      const existingEmail = await env.DB.prepare(
+        `SELECT id FROM identities WHERE id = ? OR LOWER(email) = ? LIMIT 1`,
+      )
+        .bind(i.id, i.email.toLowerCase())
+        .first<{ id: string }>();
+      if (existingEmail) continue;
+
+      let targetBizId = bizIdRemap.get(i.businessId) ?? null;
+      if (!targetBizId && i.businessDomain) {
+        const byDom = await env.DB.prepare(
+          `SELECT id FROM businesses WHERE LOWER(domain) = ? LIMIT 1`,
+        )
+          .bind(i.businessDomain.toLowerCase())
+          .first<{ id: string }>();
+        targetBizId = byDom?.id ?? null;
+      }
+      if (!targetBizId) continue;
+
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO identities (
+          id, business_id, email, display_name, reply_to,
+          signature_html, signature_text, is_default
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+        .bind(
+          i.id,
+          targetBizId,
+          i.email.toLowerCase(),
+          i.displayName,
+          i.replyTo ?? null,
+          i.signatureHtml ?? '',
+          i.signatureText ?? '',
+          i.isDefault ? 1 : 0,
+        )
+        .run();
+      identitiesRestored += 1;
+    }
+
+    for (const l of snapshot.labels ?? []) {
+      const existingLbl = await env.DB.prepare(`SELECT id FROM labels WHERE id = ? LIMIT 1`)
+        .bind(l.id)
+        .first<{ id: string }>();
+      if (existingLbl) continue;
+
+      const mappedBiz = l.businessId ? (bizIdRemap.get(l.businessId) ?? null) : null;
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO labels (id, business_id, name, color) VALUES (?, ?, ?, ?)`,
+      )
+        .bind(l.id, mappedBiz, l.name, l.color || '#64748B')
+        .run();
+      labelsRestored += 1;
+    }
+  }
+
+  // Lookup maps for restoring read/star/folder/labels on restored messages
+  const msgStateById = new Map<string, { threadId: string; isRead: boolean; isStarred: boolean }>();
+  const thrStateByOrigId = new Map<
+    string,
+    { folder: MailFolder; isStarred: boolean; labelIds: string[] }
+  >();
+  if (snapshot) {
+    for (const ms of snapshot.messageStates ?? []) {
+      msgStateById.set(ms.id, {
+        threadId: ms.threadId,
+        isRead: ms.isRead,
+        isStarred: ms.isStarred,
+      });
+    }
+    for (const ts of snapshot.threadStates ?? []) {
+      if (VALID_FOLDERS.has(ts.folder)) {
+        thrStateByOrigId.set(ts.id, {
+          folder: ts.folder,
+          isStarred: ts.isStarred,
+          labelIds: ts.labelIds ?? [],
+        });
+      }
+    }
+  }
+
+  // 2. List batch of archived email files in Google Drive
+  const listTs = Math.floor(Date.now() / 1000);
+  const listSig = await signBridgeMessage(
+    cfg.secretToken,
+    `${listTs}.list_archives.${cfg.rootFolderName}`,
+  );
+  const listRes = await postToAppsScriptBridge(
+    cfg.webhookUrl,
+    {
+      action: 'list_archives',
+      auth: { timestamp: listTs, signature: listSig },
+      rootFolderName: cfg.rootFolderName,
+      offset,
+      limit,
+    },
+    fetchImpl,
+  );
+
+  const archiveItems = listRes.items ?? [];
+  const remainingFiles = listRes.remaining ?? 0;
+
+  // 3. Process each archived email idempotently
+  for (const item of archiveItems) {
+    messagesScanned += 1;
+    try {
+      const gaTs = Math.floor(Date.now() / 1000);
+      const gaSig = await signBridgeMessage(cfg.secretToken, `${gaTs}.get_archive.${item.jsonFileId}`);
+      const arch = await postToAppsScriptBridge(
+        cfg.webhookUrl,
+        {
+          action: 'get_archive',
+          auth: { timestamp: gaTs, signature: gaSig },
+          jsonFileId: item.jsonFileId,
+          emlFileId: item.emlFileId,
+          folderId: item.folderId,
+        },
+        fetchImpl,
+      );
+
+      const meta = arch.metadata ?? {};
+      const domain = (meta.businessDomain || item.domain || '').trim().toLowerCase();
+      const direction: 'inbound' | 'outbound' =
+        meta.direction === 'outbound' || item.direction === 'outbound' ? 'outbound' : 'inbound';
+
+      // Resolve target business in D1 (by domain, else Unassigned)
+      const bizRow = domain
+        ? await env.DB.prepare(`SELECT id, slug, domain FROM businesses WHERE LOWER(domain) = ? LIMIT 1`)
+            .bind(domain)
+            .first<{ id: string; slug: string; domain: string }>()
+        : null;
+      const business = bizRow ?? {
+        id: SYSTEM_UNASSIGNED_BUSINESS_ID,
+        slug: 'unassigned',
+        domain: 'unassigned.local',
+      };
+
+      const candidateId =
+        typeof meta.messageId === 'string' && meta.messageId.trim().length > 0
+          ? meta.messageId.trim()
+          : `msg_${crypto.randomUUID()}`;
+      const rfcMessageId = cleanMessageId(meta.rfcMessageId);
+
+      // STRICT IDEMPOTENCY CHECK: Skip if message already exists by ID or (business_id, rfc_message_id)
+      const dupById = await env.DB.prepare(`SELECT id FROM messages WHERE id = ? LIMIT 1`)
+        .bind(candidateId)
+        .first<{ id: string }>();
+      if (dupById) {
+        messagesSkipped += 1;
+        await env.DB.prepare(
+          `INSERT OR IGNORE INTO drive_sync_log (message_id, status, synced_at)
+           VALUES (?, 'synced', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
+        )
+          .bind(dupById.id)
+          .run();
+        continue;
+      }
+
+      if (rfcMessageId) {
+        const dupByRfc = await env.DB.prepare(
+          `SELECT id FROM messages WHERE business_id = ? AND LOWER(rfc_message_id) = ? LIMIT 1`,
+        )
+          .bind(business.id, rfcMessageId)
+          .first<{ id: string }>();
+        if (dupByRfc) {
+          messagesSkipped += 1;
+          await env.DB.prepare(
+            `INSERT OR IGNORE INTO drive_sync_log (message_id, status, synced_at)
+             VALUES (?, 'synced', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
+          )
+            .bind(dupByRfc.id)
+            .run();
+          continue;
+        }
+      }
+
+      // Decode & parse .eml if available to recover full HTML, headers, references, and inline parts
+      let rawEmlBytes: Uint8Array | null = null;
+      let bodyText = meta.bodyText ?? '';
+      let bodyHtml = '';
+      let inReplyTo: string | null = null;
+      let references: string[] = [];
+      let headersMap: Record<string, string | string[]> = {};
+      const parsedAttachments: Array<{
+        filename: string;
+        mimeType: string;
+        bytes: Uint8Array;
+        contentId: string | null;
+        isInline: number;
+      }> = [];
+
+      if (arch.emlBase64) {
+        rawEmlBytes = decodeBase64ToBytes(arch.emlBase64);
+        const parser = new PostalMime();
+        const parsed = await parser.parse(rawEmlBytes);
+        if (parsed.text) bodyText = parsed.text;
+        if (parsed.html) bodyHtml = parsed.html;
+
+        for (const h of parsed.headers ?? []) {
+          const k = h.key.toLowerCase();
+          const prev = headersMap[k];
+          if (prev === undefined) headersMap[k] = h.value;
+          else if (Array.isArray(prev)) prev.push(h.value);
+          else headersMap[k] = [prev, h.value];
+        }
+        const getH = (k: string) => {
+          const v = headersMap[k];
+          return Array.isArray(v) ? v[0] : v;
+        };
+        inReplyTo = cleanMessageId(parsed.inReplyTo ?? getH('in-reply-to'));
+        references = parseRefsHeader(parsed.references ?? getH('references')).slice(-25);
+
+        for (const a of (parsed.attachments ?? []).slice(0, 30)) {
+          const bytes =
+            typeof a.content === 'string'
+              ? textEncoder.encode(a.content)
+              : a.content instanceof ArrayBuffer
+                ? new Uint8Array(a.content)
+                : new Uint8Array(a.content);
+          const cleanCid = a.contentId ? a.contentId.replace(/^<|>$/g, '').trim() : null;
+          parsedAttachments.push({
+            filename: sanitizeFilename(a.filename),
+            mimeType: a.mimeType || 'application/octet-stream',
+            bytes,
+            contentId: cleanCid,
+            isInline: a.disposition === 'inline' || Boolean(cleanCid) ? 1 : 0,
+          });
+        }
+      }
+
+      // If no attachments were inside .eml (e.g. outbound archive), load from Drive attachments/ folder
+      if (parsedAttachments.length === 0 && Array.isArray(arch.attachments)) {
+        for (const a of arch.attachments.slice(0, 30)) {
+          if (!a.contentBase64) continue;
+          parsedAttachments.push({
+            filename: sanitizeFilename(a.filename),
+            mimeType: a.mimeType || 'application/octet-stream',
+            bytes: decodeBase64ToBytes(a.contentBase64),
+            contentId: null,
+            isInline: 0,
+          });
+        }
+      }
+
+      const fromAddr = (meta.from?.address || 'unknown@unknown.local').trim().toLowerCase();
+      const fromName = (meta.from?.name || '').trim();
+      const toList = Array.isArray(meta.to) ? meta.to : [];
+      const ccList = Array.isArray(meta.cc) ? meta.cc : [];
+      const bccList = Array.isArray(meta.bcc) ? meta.bcc : [];
+      const subject = (meta.subject || '(No Subject)').slice(0, 998);
+      const snippet = (meta.snippet || bodyText || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+      const sentAt =
+        meta.sentAt && !Number.isNaN(new Date(meta.sentAt).getTime())
+          ? new Date(meta.sentAt).toISOString()
+          : new Date().toISOString();
+
+      // Resolve identity within business if matching
+      let identityId: string | null = null;
+      const candidateIdentityAddrs =
+        direction === 'outbound' ? [fromAddr] : toList.map((r) => r.address.toLowerCase());
+      for (const addr of candidateIdentityAddrs) {
+        const idHit = await env.DB.prepare(
+          `SELECT id FROM identities WHERE business_id = ? AND LOWER(email) = ? LIMIT 1`,
+        )
+          .bind(business.id, addr)
+          .first<{ id: string }>();
+        if (idHit) {
+          identityId = idHit.id;
+          break;
+        }
+      }
+
+      const writtenBlobs: Array<{ key: string; mode: StorageMode }> = [];
+      let rawBlobKey: string | null = null;
+      let rawStorageMode: StorageMode = 'd1_only';
+      if (rawEmlBytes) {
+        const key = `raw/${business.slug}/${candidateId}.eml`;
+        try {
+          rawStorageMode = await putBlob(env, key, rawEmlBytes, 'message/rfc822');
+          rawBlobKey = key;
+          writtenBlobs.push({ key, mode: rawStorageMode });
+        } catch {
+          rawBlobKey = null;
+        }
+      }
+
+      const savedAtts: Array<{
+        id: string;
+        filename: string;
+        mimeType: string;
+        sizeBytes: number;
+        contentId: string | null;
+        isInline: number;
+        blobKey: string;
+        storageMode: StorageMode;
+      }> = [];
+      for (const a of parsedAttachments) {
+        const attId = `att_${crypto.randomUUID()}`;
+        const blobKey = `att/${candidateId}/${attId}_${a.filename}`;
+        try {
+          const storageMode = await putBlob(env, blobKey, a.bytes, a.mimeType);
+          writtenBlobs.push({ key: blobKey, mode: storageMode });
+          savedAtts.push({
+            id: attId,
+            filename: a.filename,
+            mimeType: a.mimeType,
+            sizeBytes: a.bytes.byteLength,
+            contentId: a.contentId,
+            isInline: a.isInline,
+            blobKey,
+            storageMode,
+          });
+        } catch {
+          // skip oversized attachment in d1_only mode
+        }
+      }
+
+      const { threadId } = await resolveOrCreateThreadD1(env.DB, {
+        businessId: business.id,
+        businessDomain: business.domain,
+        subject,
+        inReplyTo,
+        references,
+        participantAddresses:
+          direction === 'inbound'
+            ? [fromAddr]
+            : [fromAddr, ...toList.map((r) => r.address), ...ccList.map((r) => r.address)],
+        direction,
+        sentAt,
+        snippet,
+      });
+
+      const savedMsgState = msgStateById.get(candidateId);
+      const isRead = savedMsgState ? (savedMsgState.isRead ? 1 : 0) : direction === 'outbound' ? 1 : 0;
+      const isStarred = savedMsgState?.isStarred ? 1 : 0;
+
+      const authResults: AuthResults = meta.authResults ?? {
+        spf: 'unknown',
+        dkim: 'unknown',
+        dmarc: 'unknown',
+      };
+
+      let headersJsonStr = JSON.stringify(headersMap);
+      if (headersJsonStr.length > 64_000) {
+        headersJsonStr = JSON.stringify({ _truncated: true });
+      }
+
+      try {
+        await env.DB.prepare(
+          `INSERT INTO messages (
+            id, thread_id, business_id, identity_id, direction,
+            rfc_message_id, in_reply_to, references_json,
+            from_name, from_address, to_json, cc_json, bcc_json, reply_to_json,
+            subject, snippet, body_text, body_html,
+            has_attachments, is_read, is_starred,
+            auth_results_json, headers_json, raw_blob_key, storage_mode, sent_at
+          ) VALUES (
+            ?, ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?, ?, ?, '[]',
+            ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?, ?, ?
+          )`,
+        )
+          .bind(
+            candidateId,
+            threadId,
+            business.id,
+            identityId,
+            direction,
+            rfcMessageId,
+            inReplyTo,
+            JSON.stringify(references),
+            fromName,
+            fromAddr,
+            JSON.stringify(toList),
+            JSON.stringify(ccList),
+            JSON.stringify(bccList),
+            subject,
+            snippet,
+            bodyText.slice(0, 500_000),
+            bodyHtml.slice(0, 1_000_000),
+            savedAtts.length > 0 ? 1 : 0,
+            isRead,
+            isStarred,
+            JSON.stringify(authResults),
+            headersJsonStr,
+            rawBlobKey,
+            rawStorageMode,
+            sentAt,
+          )
+          .run();
+      } catch (err) {
+        for (const b of writtenBlobs) {
+          await deleteBlob(env, b.key, b.mode).catch(() => {});
+        }
+        throw err;
+      }
+
+      if (savedAtts.length > 0) {
+        await env.DB.batch(
+          savedAtts.map((a) =>
+            env.DB.prepare(
+              `INSERT INTO attachments (
+                id, message_id, draft_id, filename, mime_type, size_bytes,
+                content_id, is_inline, blob_key, storage_mode
+              ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+            ).bind(
+              a.id,
+              candidateId,
+              a.filename,
+              a.mimeType,
+              a.sizeBytes,
+              a.contentId,
+              a.isInline,
+              a.blobKey,
+              a.storageMode,
+            ),
+          ),
+        );
+      }
+
+      // Apply saved thread folder/star/labels from workspace-meta.json if available
+      const origThreadId = savedMsgState?.threadId ?? meta.threadId;
+      const savedThrState = origThreadId ? thrStateByOrigId.get(origThreadId) : undefined;
+      if (savedThrState) {
+        await env.DB.prepare(
+          `UPDATE threads SET folder = ?, is_starred = MAX(is_starred, ?) WHERE id = ?`,
+        )
+          .bind(savedThrState.folder, savedThrState.isStarred ? 1 : 0, threadId)
+          .run();
+
+        for (const lblId of savedThrState.labelIds) {
+          const lblExists = await env.DB.prepare(`SELECT id FROM labels WHERE id = ? LIMIT 1`)
+            .bind(lblId)
+            .first();
+          if (lblExists) {
+            await env.DB.prepare(
+              `INSERT OR IGNORE INTO thread_labels (thread_id, label_id) VALUES (?, ?)`,
+            )
+              .bind(threadId, lblId)
+              .run();
+          }
+        }
+      }
+
+      // Mark already synced in drive_sync_log so backfill never re-uploads restored emails
+      await env.DB.prepare(
+        `INSERT OR REPLACE INTO drive_sync_log (message_id, status, drive_eml_file_id, synced_at)
+         VALUES (?, 'synced', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
+      )
+        .bind(candidateId, item.emlFileId ?? null)
+        .run();
+
+      await recalculateThreadStatsD1(env.DB, threadId);
+      messagesRestored += 1;
+    } catch (err) {
+      messagesFailed += 1;
+      const msg = err instanceof Error ? err.message : 'Restore error';
+      if (errors.length < 5) errors.push(msg.slice(0, 200));
+    }
+  }
+
+  return {
+    businessesRestored,
+    identitiesRestored,
+    labelsRestored,
+    messagesScanned,
+    messagesRestored,
+    messagesSkipped,
+    messagesFailed,
+    remainingFiles,
+    nextOffset: remainingFiles > 0 ? offset + archiveItems.length : null,
     errors,
   };
 }
