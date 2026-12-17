@@ -12,9 +12,11 @@ import {
   Star,
   Tag,
   Trash2,
+  X,
 } from 'lucide-react';
 import type { BusinessDTO, LabelDTO, StorageUsageDTO } from '@multibiz/shared';
 import { formatBytes } from '../../lib/format.js';
+import { ZmailLogo } from '../brand/ZmailLogo.js';
 
 export type NavFolder =
   | 'inbox'
@@ -28,6 +30,8 @@ export type NavFolder =
 
 interface SidebarProps {
   collapsed: boolean;
+  mobileOpen?: boolean;
+  onCloseMobile?: () => void;
   businesses: BusinessDTO[];
   selectedBusinessId: string | null;
   onSelectBusiness: (id: string | null) => void;
@@ -37,6 +41,7 @@ interface SidebarProps {
   selectedLabelId: string | null;
   onSelectLabel: (labelId: string | null) => void;
   onCreateLabel: (name: string, color: string) => Promise<void>;
+  onDeleteLabel: (labelId: string, labelName: string) => void;
   draftCount: number;
   storageUsage?: StorageUsageDTO;
   onCompose: () => void;
@@ -60,6 +65,8 @@ const LABEL_COLORS = ['#5f6368', '#0b57d0', '#188038', '#e37400', '#d93025', '#8
 export function Sidebar(props: SidebarProps) {
   const {
     collapsed,
+    mobileOpen = false,
+    onCloseMobile,
     businesses,
     selectedBusinessId,
     onSelectBusiness,
@@ -69,6 +76,7 @@ export function Sidebar(props: SidebarProps) {
     selectedLabelId,
     onSelectLabel,
     onCreateLabel,
+    onDeleteLabel,
     draftCount,
     storageUsage,
     onCompose,
@@ -91,31 +99,61 @@ export function Sidebar(props: SidebarProps) {
     setAddingLabel(false);
   };
 
-  return (
+  // On mobile drawer, always render full labels/names (never icon-only collapsed rail)
+  const isCompact = collapsed && !mobileOpen;
+
+  const sidebarInner = (
     <aside
       className={`flex h-full shrink-0 flex-col bg-[var(--surface-shell)] transition-[width] duration-150 select-none ${
-        collapsed ? 'w-[72px]' : 'w-[256px]'
+        mobileOpen
+          ? 'w-[272px] max-w-[82vw] shadow-2xl'
+          : isCompact
+            ? 'w-[72px]'
+            : 'w-[256px]'
       }`}
     >
+      {/* Mobile drawer header */}
+      {mobileOpen && (
+        <div className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--hairline)] px-4 md:hidden">
+          <div className="flex items-center gap-2">
+            <ZmailLogo size={24} />
+            <span className="text-[17px] font-medium tracking-tight text-[var(--ink-secondary)]">
+              MultiZmail
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onCloseMobile}
+            aria-label="Close navigation menu"
+            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
       {/* Iconic Gmail Floating Compose FAB */}
-      <div className={collapsed ? 'px-2 pt-1 pb-4' : 'px-3 pt-1 pb-4'}>
+      <div className={isCompact ? 'px-2 pt-1 pb-4' : 'px-3 pt-2 pb-4 md:pt-1'}>
         <button
           type="button"
-          onClick={onCompose}
+          onClick={() => {
+            onCloseMobile?.();
+            onCompose();
+          }}
           title="Compose (c)"
           className={`flex h-14 items-center justify-center gap-3 rounded-2xl bg-[var(--surface-compose)] text-[14px] font-medium text-[var(--ink-compose)] shadow-[0_1px_3px_rgba(0,0,0,0.14)] transition-all hover:bg-[var(--surface-compose-hover)] hover:shadow-[0_3px_8px_rgba(0,0,0,0.18)] cursor-pointer ${
-            collapsed ? 'w-14' : 'px-5 pr-6'
+            isCompact ? 'w-14' : 'px-5 pr-6'
           }`}
         >
           <Pencil className="h-[18px] w-[18px] shrink-0" strokeWidth={2} />
-          {!collapsed && <span>Compose</span>}
+          {!isCompact && <span>Compose</span>}
         </button>
       </div>
 
       {/* Scrollable Gmail Navigation */}
       <div className="flex-1 overflow-y-auto pb-4">
         {/* Primary Folders (Gmail Pill Style) */}
-        <nav className={collapsed ? 'space-y-1 px-2' : 'space-y-0.5 pr-3'}>
+        <nav className={isCompact ? 'space-y-1 px-2' : 'space-y-0.5 pr-3'}>
           {FOLDERS.map((f) => {
             const Icon = f.icon;
             const active = selectedFolder === f.id && selectedLabelId === null;
@@ -132,13 +170,14 @@ export function Sidebar(props: SidebarProps) {
               <button
                 key={f.id}
                 type="button"
-                title={collapsed ? f.label : undefined}
+                title={isCompact ? f.label : undefined}
                 onClick={() => {
                   onSelectLabel(null);
                   onSelectFolder(f.id);
+                  onCloseMobile?.();
                 }}
                 className={`flex h-8 w-full items-center transition-colors cursor-pointer ${
-                  collapsed
+                  isCompact
                     ? 'justify-center rounded-full'
                     : 'justify-between rounded-r-full pr-4 pl-6'
                 } ${
@@ -152,9 +191,9 @@ export function Sidebar(props: SidebarProps) {
                     className="h-[17px] w-[17px] shrink-0"
                     strokeWidth={active ? 2.1 : 1.75}
                   />
-                  {!collapsed && <span className="truncate text-[14px]">{f.label}</span>}
+                  {!isCompact && <span className="truncate text-[14px]">{f.label}</span>}
                 </span>
-                {!collapsed && badge > 0 && (
+                {!isCompact && badge > 0 && (
                   <span
                     className={`tabular-nums text-[12px] ${
                       active ? 'font-bold text-[var(--ink-nav-active)]' : 'font-semibold text-[var(--ink-secondary)]'
@@ -169,7 +208,7 @@ export function Sidebar(props: SidebarProps) {
         </nav>
 
         {/* Multi-Business Workspaces */}
-        {!collapsed && (
+        {!isCompact && (
           <div className="mt-5 pr-3">
             <div className="flex items-center justify-between pr-2 pb-1.5 pl-6">
               <span className="text-[13px] font-medium text-[var(--ink-secondary)]">
@@ -177,7 +216,10 @@ export function Sidebar(props: SidebarProps) {
               </span>
               <button
                 type="button"
-                onClick={onOpenSettings}
+                onClick={() => {
+                  onCloseMobile?.();
+                  onOpenSettings();
+                }}
                 className="flex h-6 w-6 items-center justify-center rounded-full text-[var(--ink-muted)] hover:bg-black/6 hover:text-[var(--ink-primary)] dark:hover:bg-white/10 cursor-pointer"
                 title="Manage businesses & domains"
               >
@@ -188,7 +230,10 @@ export function Sidebar(props: SidebarProps) {
             <div className="space-y-0.5">
               <button
                 type="button"
-                onClick={() => onSelectBusiness(null)}
+                onClick={() => {
+                  onSelectBusiness(null);
+                  onCloseMobile?.();
+                }}
                 className={`flex h-8 w-full items-center justify-between rounded-r-full pr-4 pl-6 text-[14px] transition-colors cursor-pointer ${
                   selectedBusinessId === null
                     ? 'bg-[var(--surface-nav-active)] font-semibold text-[var(--ink-nav-active)]'
@@ -210,7 +255,10 @@ export function Sidebar(props: SidebarProps) {
                   <button
                     key={biz.id}
                     type="button"
-                    onClick={() => onSelectBusiness(biz.id)}
+                    onClick={() => {
+                      onSelectBusiness(biz.id);
+                      onCloseMobile?.();
+                    }}
                     className={`flex h-8 w-full items-center justify-between rounded-r-full pr-4 pl-6 text-[14px] transition-colors cursor-pointer ${
                       active
                         ? 'bg-[var(--surface-nav-active)] font-semibold text-[var(--ink-nav-active)]'
@@ -237,7 +285,7 @@ export function Sidebar(props: SidebarProps) {
         )}
 
         {/* Labels */}
-        {!collapsed && (
+        {!isCompact && (
           <div className="mt-5 pr-3">
             <div className="flex items-center justify-between pr-2 pb-1.5 pl-6">
               <span className="text-[13px] font-medium text-[var(--ink-secondary)]">Labels</span>
@@ -292,19 +340,38 @@ export function Sidebar(props: SidebarProps) {
               {labels.map((lbl) => {
                 const active = selectedLabelId === lbl.id;
                 return (
-                  <button
+                  <div
                     key={lbl.id}
-                    type="button"
-                    onClick={() => onSelectLabel(active ? null : lbl.id)}
-                    className={`flex h-8 w-full items-center gap-4 rounded-r-full pr-4 pl-6 text-[14px] transition-colors cursor-pointer ${
+                    className={`group flex h-8 w-full items-center rounded-r-full pr-2 pl-6 text-[14px] transition-colors ${
                       active
                         ? 'bg-[var(--surface-nav-active)] font-semibold text-[var(--ink-nav-active)]'
                         : 'text-[var(--ink-secondary)] hover:bg-black/5 dark:hover:bg-white/8'
                     }`}
                   >
-                    <Tag className="h-4 w-4 shrink-0" style={{ color: lbl.color }} />
-                    <span className="truncate">{lbl.name}</span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectLabel(active ? null : lbl.id);
+                        onCloseMobile?.();
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-4 text-left cursor-pointer"
+                    >
+                      <Tag className="h-4 w-4 shrink-0" style={{ color: lbl.color }} />
+                      <span className="truncate">{lbl.name}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteLabel(lbl.id, lbl.name);
+                      }}
+                      title={`Delete label "${lbl.name}"`}
+                      aria-label={`Delete label ${lbl.name}`}
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-black/8 hover:text-red-600 group-hover:opacity-100 focus:opacity-100 dark:hover:bg-white/12 dark:hover:text-red-400 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 );
               })}
             </div>
@@ -312,7 +379,7 @@ export function Sidebar(props: SidebarProps) {
         )}
 
         {/* Storage Usage Monitor Bar (below Labels) */}
-        {storageUsage && !collapsed && (() => {
+        {storageUsage && !isCompact && (() => {
           const pct = Math.min(100, Math.max(0, storageUsage.percentUsed));
           const displayPct = pct > 0 && pct < 0.1 ? '<0.1%' : `${pct.toFixed(pct >= 10 ? 0 : 1)}%`;
           const barColor =
@@ -334,7 +401,10 @@ export function Sidebar(props: SidebarProps) {
               <div className="border-t border-[var(--hairline)] pt-3.5">
                 <button
                   type="button"
-                  onClick={onOpenStorage}
+                  onClick={() => {
+                    onCloseMobile?.();
+                    onOpenStorage();
+                  }}
                   title="Open Storage Monitor in Settings"
                   className="group w-full rounded-xl px-2 py-2 text-left transition-colors hover:bg-black/5 dark:hover:bg-white/8 cursor-pointer"
                 >
@@ -364,7 +434,7 @@ export function Sidebar(props: SidebarProps) {
           );
         })()}
 
-        {storageUsage && collapsed && (() => {
+        {storageUsage && isCompact && (() => {
           const pct = Math.min(100, Math.max(0, storageUsage.percentUsed));
           const displayPct = pct > 0 && pct < 0.1 ? '<0.1%' : `${pct.toFixed(0)}%`;
           const iconColor =
@@ -392,5 +462,28 @@ export function Sidebar(props: SidebarProps) {
         })()}
       </div>
     </aside>
+  );
+
+  return (
+    <>
+      {/* Desktop persistent sidebar */}
+      <div className="hidden h-full md:block">{sidebarInner}</div>
+
+      {/* Mobile slide-over drawer */}
+      {mobileOpen && (
+        <div
+          className="fixed inset-0 z-50 flex md:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation menu"
+        >
+          <div
+            className="fixed inset-0 bg-black/45 backdrop-blur-[1px]"
+            onClick={onCloseMobile}
+          />
+          <div className="relative z-10 h-full">{sidebarInner}</div>
+        </div>
+      )}
+    </>
   );
 }

@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import Link from '@tiptap/extension-link';
 import Underline from '@tiptap/extension-underline';
 import { EditorContent, useEditor } from '@tiptap/react';
@@ -13,6 +13,8 @@ import {
   Redo2,
   Underline as UnderlineIcon,
   Undo2,
+  Unlink,
+  X,
 } from 'lucide-react';
 
 interface TipTapEditorProps {
@@ -21,6 +23,7 @@ interface TipTapEditorProps {
   showToolbar?: boolean;
   autoFocus?: boolean;
   onSubmitShortcut?: () => void;
+  onPasteFiles?: (files: File[]) => void;
 }
 
 const ALLOWED_LINK_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
@@ -42,7 +45,12 @@ export function TipTapEditor({
   showToolbar = true,
   autoFocus = false,
   onSubmitShortcut,
+  onPasteFiles,
 }: TipTapEditorProps) {
+  const [linkPopoverOpen, setLinkPopoverOpen] = useState(false);
+  const [linkInput, setLinkInput] = useState('');
+  const [linkError, setLinkError] = useState<string | null>(null);
+
   const editor = useEditor({
     extensions: [
       StarterKit,
@@ -64,6 +72,16 @@ export function TipTapEditor({
         }
         return false;
       },
+      handlePaste: (_view, event) => {
+        if (!onPasteFiles || !event.clipboardData) return false;
+        const pastedFiles = Array.from(event.clipboardData.files ?? []);
+        if (pastedFiles.length > 0) {
+          event.preventDefault();
+          onPasteFiles(pastedFiles);
+          return true;
+        }
+        return false;
+      },
     },
     onUpdate: ({ editor: ed }) => {
       onChange(ed.getHTML(), ed.getText());
@@ -80,20 +98,41 @@ export function TipTapEditor({
 
   if (!editor) return null;
 
-  const setLink = () => {
-    const prev = editor.getAttributes('link').href as string | undefined;
-    const url = window.prompt('Enter URL (https://, http://, or mailto:)', prev ?? 'https://');
-    if (url === null) return;
-    if (url.trim() === '') {
-      editor.chain().focus().extendMarkRange('link').unsetLink().run();
+  const openLinkPopover = () => {
+    if (linkPopoverOpen) {
+      setLinkPopoverOpen(false);
+      setLinkError(null);
       return;
     }
-    const safeUrl = normalizeSafeHref(url);
+    const prev = editor.getAttributes('link').href as string | undefined;
+    setLinkInput(prev ?? 'https://');
+    setLinkError(null);
+    setLinkPopoverOpen(true);
+  };
+
+  const applyLink = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = linkInput.trim();
+    if (!trimmed) {
+      editor.chain().focus().extendMarkRange('link').unsetLink().run();
+      setLinkPopoverOpen(false);
+      setLinkError(null);
+      return;
+    }
+    const safeUrl = normalizeSafeHref(trimmed);
     if (!safeUrl) {
-      window.alert('Only https://, http://, and mailto: links are allowed.');
+      setLinkError('Use a valid https://, http://, or mailto: URL.');
       return;
     }
     editor.chain().focus().extendMarkRange('link').setLink({ href: safeUrl }).run();
+    setLinkPopoverOpen(false);
+    setLinkError(null);
+  };
+
+  const removeLink = () => {
+    editor.chain().focus().extendMarkRange('link').unsetLink().run();
+    setLinkPopoverOpen(false);
+    setLinkError(null);
   };
 
   const btn = (active: boolean) =>
@@ -104,7 +143,7 @@ export function TipTapEditor({
     }`;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
       {/* Writing area directly beneath Subject, just like Gmail */}
       <div
         onClick={() => editor.commands.focus()}
@@ -112,6 +151,65 @@ export function TipTapEditor({
       >
         <EditorContent editor={editor} />
       </div>
+
+      {/* Inline Link Editor Popover (replaces native window.prompt) */}
+      {linkPopoverOpen && (
+        <form
+          onSubmit={applyLink}
+          className="mx-3 mb-2 rounded-lg border border-[var(--hairline)] bg-[var(--surface-canvas)] p-2.5 shadow-lg"
+        >
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={linkInput}
+              onChange={(e) => {
+                setLinkInput(e.target.value);
+                setLinkError(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setLinkPopoverOpen(false);
+                  setLinkError(null);
+                }
+              }}
+              placeholder="https://example.com or mailto:team@domain.com"
+              autoFocus
+              className="h-7 min-w-0 flex-1 rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-2 text-[12px] text-[var(--ink-primary)] outline-none focus:border-[var(--accent)]"
+            />
+            <button
+              type="submit"
+              className="h-7 rounded-md bg-[var(--accent)] px-2.5 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] cursor-pointer"
+            >
+              Apply
+            </button>
+            {editor.isActive('link') && (
+              <button
+                type="button"
+                onClick={removeLink}
+                title="Remove link"
+                className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--hairline)] text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-red-500 cursor-pointer"
+              >
+                <Unlink className="h-3.5 w-3.5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setLinkPopoverOpen(false);
+                setLinkError(null);
+              }}
+              aria-label="Close link editor"
+              className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          {linkError && (
+            <p className="mt-1.5 text-[11px] text-red-600 dark:text-red-400">{linkError}</p>
+          )}
+        </form>
+      )}
 
       {/* Gmail-style collapsible formatting bar docked directly above Send bar */}
       {showToolbar && (
@@ -187,8 +285,8 @@ export function TipTapEditor({
           <span className="mx-1 h-4 w-px bg-[var(--hairline)]" />
           <button
             type="button"
-            onClick={setLink}
-            className={btn(editor.isActive('link'))}
+            onClick={openLinkPopover}
+            className={btn(editor.isActive('link') || linkPopoverOpen)}
             title="Insert link"
           >
             <Link2 className="h-3.5 w-3.5" />

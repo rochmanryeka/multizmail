@@ -3,12 +3,14 @@ import DOMPurify from 'dompurify';
 import {
   ALargeSmall,
   ChevronDown,
+  Loader2,
   Maximize2,
   Minimize2,
   Minus,
   Paperclip,
   Send,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import type {
@@ -20,7 +22,9 @@ import type {
 import { api } from '../../lib/api.js';
 import { formatBytes } from '../../lib/format.js';
 import { extractEmailAddresses, RecipientField } from './RecipientField.js';
+import { TemplatesPopover } from './TemplatesPopover.js';
 import { TipTapEditor } from './TipTapEditor.js';
+import type { ReplyTemplate } from '../../lib/templates.js';
 
 export interface ComposerInitialState {
   draftId?: string;
@@ -49,6 +53,7 @@ interface FloatingComposerProps {
 
 const SIG_MARKER_START = '<!--multibiz-sig-start-->';
 const SIG_MARKER_END = '<!--multibiz-sig-end-->';
+const MAX_TOTAL_ATTACHMENT_BYTES = 15 * 1024 * 1024;
 
 function replaceSignatureBlock(html: string, newSigHtml: string): string {
   const cleanSig = newSigHtml.trim()
@@ -122,14 +127,24 @@ export function FloatingComposer(props: FloatingComposerProps) {
   const [bodyHtml, setBodyHtml] = useState(initial.bodyHtml);
   const [bodyText, setBodyText] = useState(initial.bodyText);
   const [attachments, setAttachments] = useState<AttachmentDTO[]>(initial.attachments ?? []);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [savingStatus, setSavingStatus] = useState<string>('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const draftIdRef = useRef<string | undefined>(initial.draftId);
+  const dragDepthRef = useRef(0);
   const toInputRef = useRef<HTMLInputElement | null>(null);
   const ccInputRef = useRef<HTMLInputElement | null>(null);
   const bccInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    draftIdRef.current = draftId;
+  }, [draftId]);
+
+  const totalAttachmentBytes = attachments.reduce((sum, a) => sum + a.sizeBytes, 0);
 
   const allIdentities = businesses.flatMap((b) =>
     b.identities.map((id) => ({ business: b, identity: id })),
@@ -207,10 +222,35 @@ export function FloatingComposer(props: FloatingComposerProps) {
     setBodyHtml((prev) => replaceSignatureBlock(prev, entry.identity.signatureHtml));
   };
 
-  const handleUploadFile = async (file: File) => {
+  const handleInsertTemplate = (tpl: ReplyTemplate) => {
+    if (!subject.trim() && tpl.subject) {
+      setSubject(tpl.subject);
+    }
+    setBodyHtml((prev) => {
+      const sigMatch = /<div data-multibiz-sig="1">[\s\S]*?<\/div>/i.exec(prev);
+      const sigBlock = sigMatch ? sigMatch[0] : '';
+      const withoutSig = prev.replace(/<div data-multibiz-sig="1">[\s\S]*?<\/div>/gi, '').trim();
+      const isEmptyDraft =
+        !withoutSig || withoutSig === '<p></p>' || withoutSig === '<p><br></p>';
+      const combined = isEmptyDraft ? tpl.bodyHtml : `${withoutSig}${tpl.bodyHtml}`;
+      return sigBlock ? `${combined}${sigBlock}` : combined;
+    });
+    setBodyText((prev) => (prev.trim() ? `${prev.trim()}\n\n${tpl.bodyText}` : tpl.bodyText));
+  };
+
+  const handleUploadFiles = async (files: File[]) => {
+    if (files.length === 0) return;
     setError(null);
+
+    const incomingBytes = files.reduce((sum, f) => sum + f.size, 0);
+    if (totalAttachmentBytes + incomingBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+      setError('Total attachment size exceeds the 15 MB limit.');
+      return;
+    }
+
+    setUploadingCount((c) => c + files.length);
     try {
-      let currentDraftId = draftId;
+      let currentDraftId = draftIdRef.current;
       if (!currentDraftId) {
         const created = await api.createDraft({
           businessId,
@@ -226,11 +266,22 @@ export function FloatingComposer(props: FloatingComposerProps) {
           bodyText,
         });
         currentDraftId = created.id;
+        draftIdRef.current = created.id;
         setDraftId(created.id);
       }
-      const uploaded = await api.uploadDraftAttachment(currentDraftId, file);
-      setAttachments((prev) => [...prev, uploaded]);
+
+      for (const file of files) {
+        try {
+          const uploaded = await api.uploadDraftAttachment(currentDraftId, file);
+          setAttachments((prev) => [...prev, uploaded]);
+        } catch (err) {
+          setError(err instanceof Error ? err.message : `Failed to upload ${file.name}`);
+        } finally {
+          setUploadingCount((c) => Math.max(0, c - 1));
+        }
+      }
     } catch (err) {
+      setUploadingCount((c) => Math.max(0, c - files.length));
       setError(err instanceof Error ? err.message : 'Attachment upload failed');
     }
   };
@@ -324,14 +375,52 @@ export function FloatingComposer(props: FloatingComposerProps) {
       )}
 
       <div
+        onDragEnter={(e) => {
+          if (!e.dataTransfer.types.includes('Files')) return;
+          e.preventDefault();
+          dragDepthRef.current += 1;
+          setIsDraggingFiles(true);
+        }}
+        onDragOver={(e) => {
+          if (!e.dataTransfer.types.includes('Files')) return;
+          e.preventDefault();
+        }}
+        onDragLeave={(e) => {
+          if (!e.dataTransfer.types.includes('Files')) return;
+          e.preventDefault();
+          dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+          if (dragDepthRef.current === 0) setIsDraggingFiles(false);
+        }}
+        onDrop={(e) => {
+          if (!e.dataTransfer.types.includes('Files')) return;
+          e.preventDefault();
+          dragDepthRef.current = 0;
+          setIsDraggingFiles(false);
+          const dropped = Array.from(e.dataTransfer.files ?? []);
+          if (dropped.length > 0) {
+            if (minimized) setMinimized(false);
+            void handleUploadFiles(dropped);
+          }
+        }}
         className={`fixed z-40 flex flex-col overflow-hidden border border-[var(--hairline)] bg-[var(--surface-canvas)] shadow-[0_12px_40px_rgba(0,0,0,0.18)] transition-[width,height] duration-150 ${
           maximized && !minimized
-            ? 'inset-8 mx-auto max-w-4xl rounded-xl'
+            ? 'inset-2 rounded-xl sm:inset-8 sm:mx-auto sm:max-w-4xl'
             : minimized
-              ? 'right-6 bottom-0 w-72 rounded-t-xl'
-              : 'right-6 bottom-0 h-[560px] w-[580px] max-w-[calc(100vw-24px)] rounded-t-xl'
+              ? 'right-3 bottom-0 w-64 rounded-t-xl sm:right-6 sm:w-72'
+              : 'inset-2 rounded-xl sm:inset-auto sm:right-6 sm:bottom-0 sm:h-[560px] sm:w-[580px] sm:max-w-[calc(100vw-24px)] sm:rounded-t-xl sm:rounded-b-none'
         }`}
       >
+        {isDraggingFiles && !minimized && (
+          <div className="pointer-events-none absolute inset-0 z-50 flex flex-col items-center justify-center gap-2 rounded-t-xl border-2 border-dashed border-[var(--accent)] bg-[var(--surface-canvas)]/92 backdrop-blur-[1px]">
+            <Upload className="h-7 w-7 text-[var(--accent)]" />
+            <span className="text-[14px] font-medium text-[var(--ink-primary)]">
+              Drop files to attach
+            </span>
+            <span className="text-[12px] text-[var(--ink-muted)]">
+              Up to 15 MB total per message
+            </span>
+          </div>
+        )}
         {/* Gmail-inspired top header bar */}
         <div
           onClick={() => {
@@ -542,30 +631,57 @@ export function FloatingComposer(props: FloatingComposerProps) {
               showToolbar={showFormatting}
               autoFocus={isReplyMode}
               onSubmitShortcut={() => void handleSubmit()}
+              onPasteFiles={(files) => void handleUploadFiles(files)}
             />
 
-            {/* Attachments list */}
-            {attachments.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 border-t border-[var(--hairline)] px-4 py-2">
-                {attachments.map((att) => (
-                  <span
-                    key={att.id}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] py-1 pr-1.5 pl-2.5 text-[12px] text-[var(--ink-primary)]"
-                  >
-                    <span className="max-w-[170px] truncate font-medium">{att.filename}</span>
-                    <span className="tabular-nums text-[11px] text-[var(--ink-muted)]">
-                      ({formatBytes(att.sizeBytes)})
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveAttachment(att.id)}
-                      className="rounded p-0.5 text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)] cursor-pointer"
-                      title="Remove attachment"
+            {/* Attachments list + upload progress + 15 MB meter */}
+            {(attachments.length > 0 || uploadingCount > 0) && (
+              <div className="border-t border-[var(--hairline)] px-4 py-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {attachments.map((att) => (
+                    <span
+                      key={att.id}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] py-1 pr-1.5 pl-2.5 text-[12px] text-[var(--ink-primary)]"
                     >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </span>
-                ))}
+                      <span className="max-w-[170px] truncate font-medium">{att.filename}</span>
+                      <span className="tabular-nums text-[11px] text-[var(--ink-muted)]">
+                        ({formatBytes(att.sizeBytes)})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveAttachment(att.id)}
+                        className="rounded p-0.5 text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)] cursor-pointer"
+                        title="Remove attachment"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ))}
+                  {uploadingCount > 0 && (
+                    <span className="inline-flex items-center gap-1.5 rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-2.5 py-1 text-[12px] text-[var(--ink-muted)]">
+                      <Loader2 className="h-3 w-3 animate-spin text-[var(--accent)]" />
+                      <span>
+                        Uploading {uploadingCount} file{uploadingCount > 1 ? 's' : ''}...
+                      </span>
+                    </span>
+                  )}
+                </div>
+                {attachments.length > 0 && (
+                  <div className="mt-1.5 flex items-center justify-between text-[11px] tabular-nums text-[var(--ink-muted)]">
+                    <span>
+                      {attachments.length} file{attachments.length > 1 ? 's' : ''} attached
+                    </span>
+                    <span
+                      className={
+                        totalAttachmentBytes > MAX_TOTAL_ATTACHMENT_BYTES * 0.85
+                          ? 'font-medium text-amber-600 dark:text-amber-400'
+                          : ''
+                      }
+                    >
+                      {formatBytes(totalAttachmentBytes)} / 15 MB
+                    </span>
+                  </div>
+                )}
               </div>
             )}
 
@@ -581,7 +697,7 @@ export function FloatingComposer(props: FloatingComposerProps) {
                 <button
                   type="button"
                   onClick={() => void handleSubmit()}
-                  disabled={sending}
+                  disabled={sending || uploadingCount > 0}
                   title="Send (Ctrl+Enter)"
                   className="inline-flex h-9 items-center gap-2 rounded-full bg-[var(--accent)] px-5 text-[13px] font-medium text-white shadow-xs transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
                 >
@@ -609,8 +725,8 @@ export function FloatingComposer(props: FloatingComposerProps) {
                   className="hidden"
                   onChange={(e) => {
                     const files = Array.from(e.target.files ?? []);
-                    for (const file of files) {
-                      void handleUploadFile(file);
+                    if (files.length > 0) {
+                      void handleUploadFiles(files);
                     }
                     e.target.value = '';
                   }}
@@ -623,6 +739,15 @@ export function FloatingComposer(props: FloatingComposerProps) {
                 >
                   <Paperclip className="h-4 w-4" />
                 </button>
+
+                <TemplatesPopover
+                  businessId={businessId}
+                  businessName={activeEntry?.business.name ?? 'Workspace'}
+                  currentSubject={subject}
+                  currentBodyHtml={bodyHtml}
+                  currentBodyText={bodyText}
+                  onInsert={handleInsertTemplate}
+                />
               </div>
 
               <button
