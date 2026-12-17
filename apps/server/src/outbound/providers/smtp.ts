@@ -1,12 +1,39 @@
+import dns from 'node:dns/promises';
 import nodemailer from 'nodemailer';
+import { isPrivateOrLocalHost } from '@multibiz/shared';
 import { formatEmailAddress, type BuiltOutboundEmail } from '../mime-builder.js';
 import type { ProviderSendResult, SmtpProviderConfig } from './types.js';
 
-function createSmtpTransporter(config: SmtpProviderConfig) {
+async function resolvePublicSmtpHost(host: string): Promise<string> {
+  if (isPrivateOrLocalHost(host)) {
+    throw new Error('Blocked SMTP host: private, loopback, or local addresses are not allowed');
+  }
+  const records = await dns.lookup(host, { all: true });
+  if (records.length === 0) {
+    throw new Error('Could not resolve SMTP hostname');
+  }
+  for (const rec of records) {
+    if (isPrivateOrLocalHost(rec.address)) {
+      throw new Error('Blocked SMTP host: hostname resolves to a private or loopback IP');
+    }
+  }
+  return records[0]!.address;
+}
+
+function createSmtpTransporter(config: SmtpProviderConfig, pinnedIp: string) {
+  const isImplicitTls = config.secure || config.port === 465;
   return nodemailer.createTransport({
-    host: config.host,
+    // Pin TCP connection to the already-validated public IP to prevent DNS rebinding TOCTOU,
+    // while keeping TLS SNI + certificate hostname verification bound to config.host.
+    host: pinnedIp,
     port: config.port,
-    secure: config.secure || config.port === 465,
+    secure: isImplicitTls,
+    // Enforce STARTTLS on submission ports (e.g. 587) to prevent MITM plaintext downgrade
+    requireTLS: !isImplicitTls,
+    tls: {
+      servername: config.host,
+      rejectUnauthorized: true,
+    },
     auth: {
       user: config.user,
       pass: config.pass,
@@ -21,7 +48,8 @@ export async function sendViaSmtp(
   config: SmtpProviderConfig,
   email: BuiltOutboundEmail,
 ): Promise<ProviderSendResult> {
-  const transporter = createSmtpTransporter(config);
+  const pinnedIp = await resolvePublicSmtpHost(config.host);
+  const transporter = createSmtpTransporter(config, pinnedIp);
   const info = await transporter.sendMail({
     from: email.fromFormatted,
     replyTo: email.replyTo,
@@ -49,7 +77,8 @@ export async function sendViaSmtp(
 export async function verifySmtp(
   config: SmtpProviderConfig,
 ): Promise<{ ok: boolean; message: string }> {
-  const transporter = createSmtpTransporter(config);
+  const pinnedIp = await resolvePublicSmtpHost(config.host);
+  const transporter = createSmtpTransporter(config, pinnedIp);
   await transporter.verify();
   return { ok: true, message: `SMTP connection verified (${config.host}:${config.port})` };
 }

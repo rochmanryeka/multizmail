@@ -1,6 +1,7 @@
 import {
   AlertOctagon,
   Archive,
+  Inbox,
   Mail,
   MailOpen,
   Paperclip,
@@ -14,6 +15,8 @@ import { formatRelativeTime } from '../../lib/format.js';
 
 interface ThreadListProps {
   threads: ThreadSummaryDTO[];
+  totalThreadsCount: number;
+  currentFolder: string;
   drafts: DraftDTO[];
   isDraftsFolder: boolean;
   isLoading: boolean;
@@ -36,6 +39,8 @@ interface ThreadListProps {
 export function ThreadList(props: ThreadListProps) {
   const {
     threads,
+    totalThreadsCount,
+    currentFolder,
     drafts,
     isDraftsFolder,
     isLoading,
@@ -57,7 +62,23 @@ export function ThreadList(props: ThreadListProps) {
 
   const selectedArray = [...checkedIds];
   const allChecked = threads.length > 0 && threads.every((t) => checkedIds.has(t.id));
-  const totalCount = isDraftsFolder ? drafts.length : threads.length;
+  const isInTrashOrSpam = currentFolder === 'trash' || currentFolder === 'spam';
+  const totalCount = isDraftsFolder ? drafts.length : totalThreadsCount;
+
+  const handleDeleteThreads = (ids: string[]) => {
+    if (isInTrashOrSpam) {
+      if (
+        !window.confirm(
+          `Permanently delete ${ids.length} conversation${ids.length > 1 ? 's' : ''}? This cannot be undone.`,
+        )
+      ) {
+        return;
+      }
+      onBulkAction(ids, 'delete_forever');
+    } else {
+      onBulkAction(ids, 'trash');
+    }
+  };
 
   return (
     <section
@@ -85,27 +106,42 @@ export function ThreadList(props: ThreadListProps) {
 
           {selectedArray.length > 0 ? (
             <div className="flex items-center gap-0.5">
+              {isInTrashOrSpam ? (
+                <button
+                  type="button"
+                  onClick={() => onBulkAction(selectedArray, 'inbox')}
+                  className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
+                  title="Move to Inbox"
+                >
+                  <Inbox className="h-[17px] w-[17px]" strokeWidth={1.75} />
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onBulkAction(selectedArray, 'archive')}
+                    className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
+                    title="Archive (e)"
+                  >
+                    <Archive className="h-[17px] w-[17px]" strokeWidth={1.75} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onBulkAction(selectedArray, 'spam')}
+                    className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
+                    title="Report spam"
+                  >
+                    <AlertOctagon className="h-[17px] w-[17px]" strokeWidth={1.75} />
+                  </button>
+                </>
+              )}
               <button
                 type="button"
-                onClick={() => onBulkAction(selectedArray, 'archive')}
-                className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
-                title="Archive (e)"
-              >
-                <Archive className="h-[17px] w-[17px]" strokeWidth={1.75} />
-              </button>
-              <button
-                type="button"
-                onClick={() => onBulkAction(selectedArray, 'spam')}
-                className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
-                title="Report spam"
-              >
-                <AlertOctagon className="h-[17px] w-[17px]" strokeWidth={1.75} />
-              </button>
-              <button
-                type="button"
-                onClick={() => onBulkAction(selectedArray, 'trash')}
-                className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
-                title="Delete (#)"
+                onClick={() => handleDeleteThreads(selectedArray)}
+                className={`flex h-8 w-8 items-center justify-center rounded-full hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer ${
+                  isInTrashOrSpam ? 'text-red-600 dark:text-red-400' : 'text-[var(--ink-secondary)]'
+                }`}
+                title={isInTrashOrSpam ? 'Delete forever' : 'Delete (#)'}
               >
                 <Trash2 className="h-[17px] w-[17px]" strokeWidth={1.75} />
               </button>
@@ -171,7 +207,7 @@ export function ThreadList(props: ThreadListProps) {
             ? '0 messages'
             : isDraftsFolder
               ? `1–${drafts.length} of ${drafts.length}`
-              : `1–${threads.length} of ${threads.length}`}
+              : `1–${threads.length} of ${totalThreadsCount}`}
         </span>
       </div>
 
@@ -367,9 +403,11 @@ export function ThreadList(props: ThreadListProps) {
                       </button>
                       <button
                         type="button"
-                        onClick={() => onBulkAction([thread.id], 'trash')}
-                        className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-black/8 dark:hover:bg-white/12 cursor-pointer"
-                        title="Delete (#)"
+                        onClick={() => handleDeleteThreads([thread.id])}
+                        className={`flex h-8 w-8 items-center justify-center rounded-full hover:bg-black/8 dark:hover:bg-white/12 cursor-pointer ${
+                          isInTrashOrSpam ? 'text-red-600 dark:text-red-400' : 'text-[var(--ink-secondary)]'
+                        }`}
+                        title={isInTrashOrSpam ? 'Delete forever' : 'Delete (#)'}
                       >
                         <Trash2 className="h-4 w-4" strokeWidth={1.75} />
                       </button>
@@ -517,9 +555,11 @@ export function ThreadList(props: ThreadListProps) {
                   </button>
                   <button
                     type="button"
-                    onClick={() => onBulkAction([thread.id], 'trash')}
-                    className="rounded-full p-1.5 text-[var(--ink-secondary)] hover:bg-[var(--surface-elevated)] cursor-pointer"
-                    title="Delete (#)"
+                    onClick={() => handleDeleteThreads([thread.id])}
+                    className={`rounded-full p-1.5 hover:bg-[var(--surface-elevated)] cursor-pointer ${
+                      isInTrashOrSpam ? 'text-red-600 dark:text-red-400' : 'text-[var(--ink-secondary)]'
+                    }`}
+                    title={isInTrashOrSpam ? 'Delete forever' : 'Delete (#)'}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>

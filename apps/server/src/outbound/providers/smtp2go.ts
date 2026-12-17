@@ -1,3 +1,4 @@
+import { sanitizeMimeType } from '@multibiz/shared';
 import { formatEmailAddress, type BuiltOutboundEmail } from '../mime-builder.js';
 import type { ProviderSendResult, Smtp2goProviderConfig } from './types.js';
 
@@ -29,7 +30,7 @@ export async function sendViaSmtp2go(
     payload.attachments = email.attachments.map((a) => ({
       filename: a.filename,
       fileblob: a.content.toString('base64'),
-      mimetype: a.contentType,
+      mimetype: sanitizeMimeType(a.contentType),
     }));
   }
 

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
-import { stripHeaderCrlf, type EmailAddress } from '@multibiz/shared';
+import { sanitizeMimeType, stripHeaderCrlf, type EmailAddress } from '@multibiz/shared';
 
 export interface OutboundAttachmentInput {
   id: string;
@@ -53,8 +53,8 @@ export function formatEmailAddress(addr: EmailAddress): string {
   if (!addr.name || !addr.name.trim()) {
     return cleanAddr;
   }
-  const safeName = addr.name.trim().replace(/["\r\n]/g, '');
-  return `"${safeName}" <${cleanAddr}>`;
+  const safeName = addr.name.trim().replace(/[\\"\r\n]/g, '');
+  return safeName ? `"${safeName}" <${cleanAddr}>` : cleanAddr;
 }
 
 export function htmlToPlainText(html: string): string {
@@ -111,7 +111,7 @@ export async function buildOutboundEmail(
 
   const attachments = (input.attachments ?? []).map((att) => ({
     filename: att.filename,
-    contentType: att.mimeType,
+    contentType: sanitizeMimeType(att.mimeType),
     content: fs.readFileSync(att.absPath),
   }));
 

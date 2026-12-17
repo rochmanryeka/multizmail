@@ -1728,7 +1728,7 @@ export function SettingsModal(props: SettingsModalProps) {
                 <ol className="list-decimal space-y-1 pl-4">
                   <li>
                     Open <code className="font-mono">https://script.google.com</code> while signed
-                    into your Google account (e.g. <code className="font-mono">zavigrid@gmail.com</code>).
+                    into your Google account (e.g. <code className="font-mono">you@gmail.com</code>).
                   </li>
                   <li>
                     Create a new project and paste <code className="font-mono">scripts/google-drive-bridge.gs</code> from this repo.

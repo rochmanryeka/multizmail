@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import DOMPurify from 'dompurify';
 import type {
+  AttachmentDTO,
   BulkThreadAction,
   DraftDTO,
   MessageDTO,
@@ -36,7 +37,23 @@ function escapeHtml(text: string): string {
 function sanitizeSignatureHtml(raw: string): string {
   if (!raw.trim()) return '';
   return DOMPurify.sanitize(raw, {
-    FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'meta', 'base'],
+    USE_PROFILES: { html: true },
+    FORBID_TAGS: [
+      'script',
+      'iframe',
+      'object',
+      'embed',
+      'form',
+      'input',
+      'button',
+      'meta',
+      'base',
+      'style',
+      'link',
+      'svg',
+      'math',
+    ],
+    FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'formaction', 'xlink:href'],
     ALLOW_DATA_ATTR: false,
   });
 }
@@ -67,6 +84,7 @@ export function App() {
     fromEmail: string;
     undoWindowMs: number;
     pendingCloudPayload?: SendEmailRequest;
+    pendingAttachments?: AttachmentDTO[];
   } | null>(null);
   const [sendErrorBanner, setSendErrorBanner] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -336,7 +354,7 @@ export function App() {
   }, []);
 
   const handleSendEmail = useCallback(
-    async (req: SendEmailRequest, fromEmail: string) => {
+    async (req: SendEmailRequest, fromEmail: string, sentAttachments: AttachmentDTO[]) => {
       setSendErrorBanner(null);
 
       if (appMode === 'cloud') {
@@ -349,6 +367,7 @@ export function App() {
           fromEmail,
           undoWindowMs: 5000,
           pendingCloudPayload: req,
+          pendingAttachments: sentAttachments,
         });
 
         cloudSendTimerRef.current = window.setTimeout(() => {
@@ -372,6 +391,7 @@ export function App() {
                 subject: req.subject,
                 bodyHtml: req.bodyHtml,
                 bodyText: req.bodyText,
+                attachments: sentAttachments,
               });
             });
         }, 5000);
@@ -383,6 +403,7 @@ export function App() {
         queueId: res.queueId,
         fromEmail,
         undoWindowMs: res.undoWindowMs,
+        pendingAttachments: sentAttachments,
       });
       refreshAll();
     },
@@ -397,6 +418,7 @@ export function App() {
           cloudSendTimerRef.current = null;
         }
         const p = undoToast.pendingCloudPayload;
+        const savedAtts = undoToast.pendingAttachments ?? [];
         setUndoToast(null);
         setComposer({
           draftId: p.draftId,
@@ -411,10 +433,12 @@ export function App() {
           subject: p.subject,
           bodyHtml: p.bodyHtml,
           bodyText: p.bodyText,
+          attachments: savedAtts,
         });
         return;
       }
 
+      const savedAtts = undoToast?.pendingAttachments ?? [];
       const res = await api.undoSend(queueId);
       setUndoToast(null);
       if (res.cancelled && res.payload) {
@@ -431,6 +455,7 @@ export function App() {
           subject: res.payload.subject,
           bodyHtml: res.payload.bodyHtml,
           bodyText: res.payload.bodyText,
+          attachments: savedAtts,
         });
       }
     },
@@ -545,7 +570,7 @@ export function App() {
         appMode={appMode}
         syncStatus={syncStatusQuery.data}
         onLogout={
-          appMode === 'cloud'
+          authQuery.data?.authRequired
             ? () => {
                 void api.logout().then(() => {
                   queryClient.clear();
@@ -627,6 +652,8 @@ export function App() {
             {showListPane && (
               <ThreadList
                 threads={threads}
+                totalThreadsCount={threadsQuery.data?.totalCount ?? threads.length}
+                currentFolder={selectedFolder}
                 drafts={drafts}
                 isDraftsFolder={selectedFolder === 'drafts'}
                 isLoading={threadsQuery.isLoading}

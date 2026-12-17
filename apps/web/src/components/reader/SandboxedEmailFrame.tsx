@@ -10,22 +10,65 @@ interface SandboxedEmailFrameProps {
   darkMode: boolean;
 }
 
+const SAFE_CID_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const MAX_CID_INLINE_BYTES = 5 * 1024 * 1024;
+
+function normalizeRemoteUrl(val: string): string {
+  const trimmed = val.trim();
+  if (trimmed.startsWith('//')) {
+    return `https:${trimmed}`;
+  }
+  return trimmed;
+}
+
+function normalizeSrcset(raw: string): string {
+  return raw
+    .split(',')
+    .map((entry) => {
+      const parts = entry.trim().split(/\s+/);
+      if (parts[0]?.startsWith('//')) {
+        parts[0] = `https:${parts[0]}`;
+      }
+      return parts.join(' ');
+    })
+    .join(', ');
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('Failed to encode inline image'));
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read inline image'));
+    reader.readAsDataURL(blob);
+  });
+}
+
 export function sanitizeEmailHtml(
   rawHtml: string,
   attachments: AttachmentDTO[],
   allowRemoteImages: boolean,
+  cidDataUrls: Record<string, string> = {},
 ): { safeHtml: string; blockedRemoteCount: number } {
   const cidMap = new Map<string, string>();
   for (const att of attachments) {
     if (att.contentId) {
-      cidMap.set(att.contentId.toLowerCase(), att.downloadUrl);
+      const key = att.contentId.replace(/^<|>$/g, '').trim().toLowerCase();
+      const resolved = cidDataUrls[key];
+      if (resolved) {
+        cidMap.set(key, resolved);
+      }
     }
   }
 
   let blockedRemoteCount = 0;
 
-  // Sanitize strictly with DOMPurify first (also forbid <style>/<link> to prevent UI redressing & CSS trackers)
+  // Sanitize strictly with DOMPurify using HTML-only profile (blocks SVG/MathML mXSS & <svg><image> trackers,
+  // and forbids <style>/<link> to prevent UI redressing & CSS trackers)
   const clean = DOMPurify.sanitize(rawHtml, {
+    USE_PROFILES: { html: true },
     FORBID_TAGS: [
       'script',
       'iframe',
@@ -38,8 +81,10 @@ export function sanitizeEmailHtml(
       'base',
       'style',
       'link',
+      'svg',
+      'math',
     ],
-    FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'formaction'],
+    FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'formaction', 'xlink:href'],
     ALLOW_DATA_ATTR: false,
   });
 
@@ -54,16 +99,20 @@ export function sanitizeEmailHtml(
     const src = (img.getAttribute('src') ?? '').trim();
     const srcset = (img.getAttribute('srcset') ?? '').trim();
 
-    if (srcset && !allowRemoteImages) {
-      blockedRemoteCount += 1;
-      img.removeAttribute('srcset');
+    if (srcset) {
+      if (!allowRemoteImages) {
+        blockedRemoteCount += 1;
+        img.removeAttribute('srcset');
+      } else {
+        img.setAttribute('srcset', normalizeSrcset(srcset));
+      }
     }
 
     if (src.toLowerCase().startsWith('cid:')) {
-      const cid = src.slice(4).replace(/^<|>$/g, '').toLowerCase();
-      const localUrl = cidMap.get(cid);
-      if (localUrl) {
-        img.setAttribute('src', localUrl);
+      const cid = src.slice(4).replace(/^<|>$/g, '').trim().toLowerCase();
+      const dataUrl = cidMap.get(cid);
+      if (dataUrl) {
+        img.setAttribute('src', dataUrl);
       } else {
         img.removeAttribute('src');
       }
@@ -80,6 +129,10 @@ export function sanitizeEmailHtml(
           'style',
           'display:inline-block;padding:2px 6px;border:1px dashed #9ca3af;font-size:11px;color:#6b7280;',
         );
+      } else {
+        // Normalize protocol-relative URLs (about:srcdoc has no https: scheme) and suppress Referer
+        img.setAttribute('src', normalizeRemoteUrl(src));
+        img.setAttribute('referrerpolicy', 'no-referrer');
       }
     }
   });
@@ -106,10 +159,29 @@ export function sanitizeEmailHtml(
     });
     doc.querySelectorAll('[style]').forEach((el) => {
       const styleVal = el.getAttribute('style') ?? '';
-      if (/url\s*\(/i.test(styleVal)) {
+      // Catch url(...), image-set(...), and CSS hex-escape obfuscation (e.g. \75rl(...))
+      if (/(?:url|image-set)\s*\(|\\[0-9a-f]{1,6}/i.test(styleVal)) {
         blockedRemoteCount += 1;
-        el.setAttribute('style', styleVal.replace(/url\s*\([^)]*\)/gi, 'none'));
+        el.setAttribute(
+          'style',
+          styleVal
+            .replace(/\\[0-9a-f]{1,6}\s?/gi, '')
+            .replace(/(?:url|image-set)\s*\([^)]*\)/gi, 'none'),
+        );
       }
+    });
+  } else {
+    doc.querySelectorAll('source[srcset]').forEach((el) => {
+      const ss = (el.getAttribute('srcset') ?? '').trim();
+      if (ss) el.setAttribute('srcset', normalizeSrcset(ss));
+    });
+    doc.querySelectorAll('[background]').forEach((el) => {
+      const bg = (el.getAttribute('background') ?? '').trim();
+      if (bg.startsWith('//')) el.setAttribute('background', normalizeRemoteUrl(bg));
+    });
+    doc.querySelectorAll('video[poster]').forEach((el) => {
+      const poster = (el.getAttribute('poster') ?? '').trim();
+      if (poster.startsWith('//')) el.setAttribute('poster', normalizeRemoteUrl(poster));
     });
   }
 
@@ -139,6 +211,19 @@ export function sanitizeEmailHtml(
   };
 }
 
+function estimateFrameHeight(safeHtml: string, text: string): number {
+  const plain = safeHtml
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const textLen = plain.length || text.length;
+  const blockCount = (safeHtml.match(/<(?:p|div|tr|li|br|h[1-6]|blockquote)\b/gi) ?? []).length;
+  const imgCount = (safeHtml.match(/<img\b/gi) ?? []).length;
+  const textLines = Math.ceil(textLen / 85);
+  const estimatedPx = Math.max(textLines * 22, blockCount * 24) + imgCount * 140 + 48;
+  return Math.min(1400, Math.max(200, estimatedPx));
+}
+
 export function SandboxedEmailFrame({
   html,
   text,
@@ -146,33 +231,90 @@ export function SandboxedEmailFrame({
   darkMode,
 }: SandboxedEmailFrameProps) {
   const [allowRemote, setAllowRemote] = useState(false);
+  const [cidDataUrls, setCidDataUrls] = useState<Record<string, string>>({});
   const [frameHeight, setFrameHeight] = useState(240);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
   const hasHtml = html.trim().length > 0;
 
+  // Reset remote-image consent whenever message HTML changes
+  useEffect(() => {
+    setAllowRemote(false);
+  }, [html]);
+
+  // Resolve inline cid: raster images via authenticated parent fetch into data: URLs so they
+  // render reliably inside the opaque-origin sandboxed srcdoc iframe (even with SameSite=Strict).
+  useEffect(() => {
+    if (!hasHtml) {
+      setCidDataUrls({});
+      return;
+    }
+    const inlineCandidates = attachments.filter((a) => {
+      if (!a.contentId) return false;
+      const mime = (a.mimeType || '').split(';')[0]?.trim().toLowerCase() ?? '';
+      return SAFE_CID_IMAGE_TYPES.has(mime) && a.sizeBytes <= MAX_CID_INLINE_BYTES;
+    });
+    if (inlineCandidates.length === 0) {
+      setCidDataUrls({});
+      return;
+    }
+
+    let cancelled = false;
+    void (async () => {
+      const entries: Record<string, string> = {};
+      await Promise.all(
+        inlineCandidates.map(async (att) => {
+          try {
+            const res = await fetch(att.downloadUrl, { credentials: 'same-origin' });
+            if (!res.ok) return;
+            const blob = await res.blob();
+            const mime = (att.mimeType || blob.type || '').split(';')[0]?.trim().toLowerCase() ?? '';
+            if (!SAFE_CID_IMAGE_TYPES.has(mime)) return;
+            const dataUrl = await blobToDataUrl(blob);
+            const key = att.contentId!.replace(/^<|>$/g, '').trim().toLowerCase();
+            entries[key] = dataUrl;
+          } catch {
+            // Skip failed inline image silently
+          }
+        }),
+      );
+      if (!cancelled) {
+        setCidDataUrls(entries);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [hasHtml, attachments]);
+
   const { safeHtml, blockedRemoteCount } = useMemo(() => {
     if (!hasHtml) return { safeHtml: '', blockedRemoteCount: 0 };
-    return sanitizeEmailHtml(html, attachments, allowRemote);
-  }, [hasHtml, html, attachments, allowRemote]);
+    return sanitizeEmailHtml(html, attachments, allowRemote, cidDataUrls);
+  }, [hasHtml, html, attachments, allowRemote, cidDataUrls]);
 
   const srcDoc = useMemo(() => {
-    const bg = darkMode ? '#18181b' : '#ffffff';
-    const fg = darkMode ? '#e4e4e7' : '#111827';
-    const linkColor = darkMode ? '#60a5fa' : '#2563eb';
+    // Rich HTML emails (e.g. SendGrid/newsletters) frequently hardcode dark inline text colors
+    // without an explicit background; using a clean white email canvas preserves readability.
+    const hasInlineColors = /color\s*:/i.test(safeHtml) || /bgcolor\s*=/i.test(safeHtml);
+    const useLightPaper = !darkMode || hasInlineColors;
+    const bg = useLightPaper ? '#ffffff' : '#18181b';
+    const fg = useLightPaper ? '#111827' : '#e4e4e7';
+    const linkColor = useLightPaper ? '#2563eb' : '#60a5fa';
     const csp = allowRemote
-      ? "default-src 'none'; img-src http: https: data: 'self'; style-src 'unsafe-inline';"
-      : "default-src 'none'; img-src data: 'self'; style-src 'unsafe-inline';";
+      ? "default-src 'none'; img-src https: http: data:; style-src 'unsafe-inline';"
+      : "default-src 'none'; img-src data:; style-src 'unsafe-inline';";
 
     return `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8" />
+<meta name="referrer" content="no-referrer" />
 <meta http-equiv="Content-Security-Policy" content="${csp}" />
 <style>
   html, body {
     margin: 0;
-    padding: 0;
+    padding: ${useLightPaper && darkMode ? '12px' : '0'};
     background: ${bg};
     color: ${fg};
     font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -196,9 +338,7 @@ export function SandboxedEmailFrame({
   }, [safeHtml, darkMode, allowRemote]);
 
   useEffect(() => {
-    // Estimate height cleanly without allow-same-origin/allow-scripts on sandbox
-    const lines = Math.max(6, Math.ceil((safeHtml.length || text.length) / 95));
-    setFrameHeight(Math.min(900, Math.max(160, lines * 22)));
+    setFrameHeight(estimateFrameHeight(safeHtml, text));
   }, [safeHtml, text]);
 
   if (!hasHtml) {

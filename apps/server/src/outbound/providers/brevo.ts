@@ -1,3 +1,4 @@
+import { stripHeaderCrlf } from '@multibiz/shared';
 import type { BuiltOutboundEmail } from '../mime-builder.js';
 import type { BrevoProviderConfig, ProviderSendResult } from './types.js';
 
@@ -16,12 +17,14 @@ export async function sendViaBrevo(
     headers['References'] = email.references.join(' ');
   }
 
+  const cleanName = (n?: string) => (n ? stripHeaderCrlf(n) || undefined : undefined);
+
   const payload: Record<string, unknown> = {
     sender: {
       email: email.from.address,
-      name: email.from.name || email.from.address,
+      name: cleanName(email.from.name) || email.from.address,
     },
-    to: email.to.map((r) => ({ email: r.address, name: r.name })),
+    to: email.to.map((r) => ({ email: r.address, name: cleanName(r.name) })),
     subject: email.subject,
     htmlContent: email.html,
     textContent: email.text,
@@ -30,10 +33,10 @@ export async function sendViaBrevo(
 
   if (email.replyTo) payload.replyTo = { email: email.replyTo };
   if (email.cc.length > 0) {
-    payload.cc = email.cc.map((r) => ({ email: r.address, name: r.name }));
+    payload.cc = email.cc.map((r) => ({ email: r.address, name: cleanName(r.name) }));
   }
   if (email.bcc.length > 0) {
-    payload.bcc = email.bcc.map((r) => ({ email: r.address, name: r.name }));
+    payload.bcc = email.bcc.map((r) => ({ email: r.address, name: cleanName(r.name) }));
   }
   if (email.attachments.length > 0) {
     payload.attachment = email.attachments.map((a) => ({

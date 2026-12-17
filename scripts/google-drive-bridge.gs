@@ -2,23 +2,120 @@
  * MultiZmail — Google Drive Archive Sync & Restore Bridge (Google Apps Script)
  *
  * Setup / Update (2 minutes, 100% Free, never expires):
- * 1. Open https://script.google.com while signed into your Google account (e.g. zavigrid@gmail.com)
- * 2. Paste this entire file into Code.gs and set FALLBACK_SHARED_SECRET (or Script Property SHARED_SECRET)
+ * 1. Open https://script.google.com while signed into your Google account (e.g. you@gmail.com)
+ * 2. Paste this entire file into Code.gs and set Script Property SHARED_SECRET (recommended) or FALLBACK_SHARED_SECRET
+ *    Optionally set Script Property ALLOWED_ROOT_FOLDER_NAME (default: "MultiZmail Archive") or ALLOWED_ROOT_FOLDER_ID
  * 3. First time: Deploy -> New deployment -> Web app (Execute as: Me, Who has access: Anyone)
  *    Updating existing deployment: Deploy -> Manage deployments -> Edit (pencil) -> Version: New version -> Deploy
  *    (Updating in-place keeps your exact same /exec URL!)
  */
 
 const FALLBACK_SHARED_SECRET = 'PASTE_YOUR_SHARED_SECRET_HERE';
+const DEFAULT_ROOT_FOLDER_NAME = 'MultiZmail Archive';
 const ANTI_REPLAY_WINDOW_SEC = 300; // 5 minutes
 const BACKUP_FOLDER_NAME = '_backup';
 const METADATA_FILENAME = 'workspace-meta.json';
 const MAX_RESTORE_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_JSON_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_ANCESTRY_DEPTH = 10;
+
+function canonicalJson_(value) {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    var arrParts = [];
+    for (var i = 0; i < value.length; i++) {
+      arrParts.push(value[i] === undefined ? 'null' : canonicalJson_(value[i]));
+    }
+    return '[' + arrParts.join(',') + ']';
+  }
+  var keys = Object.keys(value)
+    .filter(function (k) {
+      return value[k] !== undefined;
+    })
+    .sort();
+  var objParts = [];
+  for (var j = 0; j < keys.length; j++) {
+    var k = keys[j];
+    objParts.push(JSON.stringify(k) + ':' + canonicalJson_(value[k]));
+  }
+  return '{' + objParts.join(',') + '}';
+}
+
+function sha256Hex_(str) {
+  var digest = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256,
+    str,
+    Utilities.Charset.UTF_8,
+  );
+  return bytesToHex_(digest);
+}
+
+/**
+ * Verifies that a Drive File or Folder is strictly inside the configured archive rootFolder,
+ * preventing arbitrary Google Drive file exfiltration via crafted file/folder IDs.
+ */
+function isDescendantOf_(item, targetRootId) {
+  if (!item || !targetRootId) return false;
+  if (item.getId() === targetRootId) return true;
+  var visited = {};
+  var queue = [{ node: item, depth: 0 }];
+  var steps = 0;
+  while (queue.length > 0 && steps < 50) {
+    steps++;
+    var current = queue.shift();
+    if (current.depth >= MAX_ANCESTRY_DEPTH) continue;
+    var parents = current.node.getParents();
+    while (parents.hasNext()) {
+      var p = parents.next();
+      var pid = p.getId();
+      if (pid === targetRootId) return true;
+      if (!visited[pid]) {
+        visited[pid] = true;
+        queue.push({ node: p, depth: current.depth + 1 });
+      }
+    }
+  }
+  return false;
+}
 
 function getSharedSecret_() {
   var prop = PropertiesService.getScriptProperties().getProperty('SHARED_SECRET');
   if (prop && prop.trim()) return prop.trim();
   return FALLBACK_SHARED_SECRET.trim();
+}
+
+/**
+ * Resolves the server-pinned archive root folder so callers can never shift containment
+ * to arbitrary top-level folders in Google Drive even if the Worker or secret is compromised.
+ */
+function resolvePinnedRootFolder_(requestedName, createIfMissing) {
+  var props = PropertiesService.getScriptProperties();
+  var pinnedId = (props.getProperty('ALLOWED_ROOT_FOLDER_ID') || '').trim();
+  if (pinnedId) {
+    try {
+      return { ok: true, folder: DriveApp.getFolderById(pinnedId) };
+    } catch (_e) {
+      return { ok: false, error: 'Pinned ALLOWED_ROOT_FOLDER_ID not found' };
+    }
+  }
+
+  var pinnedName = (props.getProperty('ALLOWED_ROOT_FOLDER_NAME') || DEFAULT_ROOT_FOLDER_NAME).trim();
+  var reqName = String(requestedName || pinnedName).trim();
+  if (reqName !== pinnedName) {
+    return {
+      ok: false,
+      error:
+        'Access denied: rootFolderName must match pinned folder "' +
+        pinnedName +
+        '" (update Script Property ALLOWED_ROOT_FOLDER_NAME to change it)',
+    };
+  }
+  var folder = createIfMissing
+    ? getOrCreateFolder_(DriveApp.getRootFolder(), pinnedName)
+    : findFolder_(DriveApp.getRootFolder(), pinnedName);
+  return { ok: true, folder: folder };
 }
 
 function jsonOut_(obj) {
@@ -44,18 +141,40 @@ function timingSafeEqual_(a, b) {
   return diff === 0;
 }
 
-function verifyHmac_(auth, canonicalMessage) {
+function verifyFullPayloadHmac_(body) {
   var secret = getSharedSecret_();
   if (!secret || secret === 'PASTE_YOUR_SHARED_SECRET_HERE') {
     return { ok: false, error: 'SHARED_SECRET is not configured in Google Apps Script' };
   }
-  if (!auth || typeof auth.timestamp !== 'number' || typeof auth.signature !== 'string') {
-    return { ok: false, error: 'Missing HMAC auth object' };
+  var auth = body && typeof body === 'object' ? body.auth : null;
+  if (
+    !auth ||
+    typeof auth !== 'object' ||
+    typeof auth.timestamp !== 'number' ||
+    typeof auth.signature !== 'string' ||
+    typeof auth.nonce !== 'string' ||
+    !/^[a-zA-Z0-9_-]{8,128}$/.test(auth.nonce)
+  ) {
+    return { ok: false, error: 'Missing or invalid HMAC auth object (upgrade bridge client)' };
   }
   var nowSec = Math.floor(Date.now() / 1000);
   if (Math.abs(nowSec - auth.timestamp) > ANTI_REPLAY_WINDOW_SEC) {
     return { ok: false, error: 'Request timestamp outside 5-minute anti-replay window' };
   }
+
+  // Reconstruct unsigned payload (all keys except "auth") and hash deterministically
+  var unsigned = {};
+  var keys = Object.keys(body);
+  for (var i = 0; i < keys.length; i++) {
+    var k = keys[i];
+    if (k !== 'auth') {
+      unsigned[k] = body[k];
+    }
+  }
+  var bodyHash = sha256Hex_(canonicalJson_(unsigned));
+  var canonicalMessage =
+    auth.timestamp + '.' + auth.nonce + '.' + String(body.action || '') + '.' + bodyHash;
+
   var expectedBytes = Utilities.computeHmacSha256Signature(
     canonicalMessage,
     secret,
@@ -64,6 +183,29 @@ function verifyHmac_(auth, canonicalMessage) {
   var expectedHex = bytesToHex_(expectedBytes);
   if (!timingSafeEqual_(auth.signature.toLowerCase(), expectedHex.toLowerCase())) {
     return { ok: false, error: 'Invalid HMAC signature' };
+  }
+
+  // Prevent replay attacks atomically using ScriptLock + ScriptCache (checked AFTER HMAC succeeds
+  // so unauthenticated callers cannot hold locks or pollute the nonce cache)
+  var cache = CacheService.getScriptCache();
+  var nonceKey = 'mbz_nonce_' + auth.nonce;
+  var lock = LockService.getScriptLock();
+  var locked = false;
+  try {
+    locked = lock.tryLock(5000);
+    if (!locked) {
+      return { ok: false, error: 'Bridge busy, please retry' };
+    }
+    if (cache && cache.get(nonceKey)) {
+      return { ok: false, error: 'Replayed request nonce rejected' };
+    }
+    if (cache) {
+      cache.put(nonceKey, '1', ANTI_REPLAY_WINDOW_SEC + 60);
+    }
+  } finally {
+    if (locked) {
+      lock.releaseLock();
+    }
   }
   return { ok: true };
 }
@@ -149,12 +291,8 @@ function listAllArchives_(rootFolder) {
 }
 
 function doGet() {
-  return jsonOut_({
-    ok: true,
-    service: 'MultiZmail Google Drive Bridge',
-    version: 2,
-    capabilities: ['ping', 'archive_email', 'backup_metadata', 'get_metadata', 'list_archives', 'get_archive'],
-  });
+  // Minimal health response — do not advertise internal capabilities or version publicly
+  return jsonOut_({ ok: true });
 }
 
 function doPost(e) {
@@ -164,15 +302,23 @@ function doPost(e) {
     }
 
     var body = JSON.parse(e.postData.contents);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return jsonOut_({ ok: false, error: 'Invalid JSON request body' });
+    }
+
+    // Verify full-payload HMAC-SHA256 + anti-replay nonce BEFORE dispatching any action
+    var authCheck = verifyFullPayloadHmac_(body);
+    if (!authCheck.ok) {
+      return jsonOut_(authCheck);
+    }
+
     var action = body.action;
-    var rootFolderName = body.rootFolderName || 'MultiZmail Archive';
+    var requestedRootFolderName = body.rootFolderName || DEFAULT_ROOT_FOLDER_NAME;
 
     if (action === 'ping') {
-      var pingCanonical = body.auth.timestamp + '.ping.' + rootFolderName;
-      var pingCheck = verifyHmac_(body.auth, pingCanonical);
-      if (!pingCheck.ok) return jsonOut_(pingCheck);
-
-      var rootFolder = getOrCreateFolder_(DriveApp.getRootFolder(), rootFolderName);
+      var pinnedPing = resolvePinnedRootFolder_(requestedRootFolderName, true);
+      if (!pinnedPing.ok) return jsonOut_({ ok: false, error: pinnedPing.error });
+      var rootFolder = pinnedPing.folder;
       var accountEmail = '';
       try {
         accountEmail = Session.getActiveUser().getEmail() || '';
@@ -188,13 +334,15 @@ function doPost(e) {
     }
 
     if (action === 'archive_email') {
+      var pinnedArch = resolvePinnedRootFolder_(requestedRootFolderName, true);
+      if (!pinnedArch.ok) return jsonOut_({ ok: false, error: pinnedArch.error });
+
       var messageId = String(body.messageId || '');
       var direction = body.direction === 'outbound' ? 'outbound' : 'inbound';
-      var domain = String(body.domain || 'unassigned.local').toLowerCase();
-      var canonical =
-        body.auth.timestamp + '.archive_email.' + messageId + '.' + direction + '.' + domain;
-      var authCheck = verifyHmac_(body.auth, canonical);
-      if (!authCheck.ok) return jsonOut_(authCheck);
+      var domain = String(body.domain || 'unassigned.local').toLowerCase().trim();
+      if (!domain || domain === BACKUP_FOLDER_NAME || domain === '.' || domain === '..') {
+        domain = 'unassigned.local';
+      }
 
       var sentDate = body.sentAt ? new Date(body.sentAt) : new Date();
       if (isNaN(sentDate.getTime())) sentDate = new Date();
@@ -204,8 +352,8 @@ function doPost(e) {
       var hh = ('0' + sentDate.getUTCHours()).slice(-2);
       var mm = ('0' + sentDate.getUTCMinutes()).slice(-2);
 
-      // Folder tree: MultiZmail Archive / <domain> / <YYYY> / <MM> / <inbound|outbound>
-      var root = getOrCreateFolder_(DriveApp.getRootFolder(), rootFolderName);
+      // Folder tree: <pinned archive root> / <domain> / <YYYY> / <MM> / <inbound|outbound>
+      var root = pinnedArch.folder;
       var domainDir = getOrCreateFolder_(root, domain);
       var yearDir = getOrCreateFolder_(domainDir, year);
       var monthDir = getOrCreateFolder_(yearDir, month);
@@ -269,11 +417,9 @@ function doPost(e) {
     }
 
     if (action === 'backup_metadata') {
-      var metaCanonical = body.auth.timestamp + '.backup_metadata.' + rootFolderName;
-      var metaCheck = verifyHmac_(body.auth, metaCanonical);
-      if (!metaCheck.ok) return jsonOut_(metaCheck);
-
-      var rootM = getOrCreateFolder_(DriveApp.getRootFolder(), rootFolderName);
+      var pinnedM = resolvePinnedRootFolder_(requestedRootFolderName, true);
+      if (!pinnedM.ok) return jsonOut_({ ok: false, error: pinnedM.error });
+      var rootM = pinnedM.folder;
       var backupDir = getOrCreateFolder_(rootM, BACKUP_FOLDER_NAME);
       var content = JSON.stringify(body.snapshot || {}, null, 2);
       var existingMeta = backupDir.getFilesByName(METADATA_FILENAME);
@@ -293,18 +439,20 @@ function doPost(e) {
     }
 
     if (action === 'get_metadata') {
-      var gmCanonical = body.auth.timestamp + '.get_metadata.' + rootFolderName;
-      var gmCheck = verifyHmac_(body.auth, gmCanonical);
-      if (!gmCheck.ok) return jsonOut_(gmCheck);
-
-      var rootGM = findFolder_(DriveApp.getRootFolder(), rootFolderName);
+      var pinnedGM = resolvePinnedRootFolder_(requestedRootFolderName, false);
+      if (!pinnedGM.ok) return jsonOut_({ ok: false, error: pinnedGM.error });
+      var rootGM = pinnedGM.folder;
       if (!rootGM) return jsonOut_({ ok: true, found: false, snapshot: null });
       var bDir = findFolder_(rootGM, BACKUP_FOLDER_NAME);
       if (!bDir) return jsonOut_({ ok: true, found: false, snapshot: null });
       var mIter = bDir.getFilesByName(METADATA_FILENAME);
       if (!mIter.hasNext()) return jsonOut_({ ok: true, found: false, snapshot: null });
 
-      var rawMeta = mIter.next().getBlob().getDataAsString('UTF-8');
+      var metaObj = mIter.next();
+      if (metaObj.getSize() > MAX_JSON_FILE_BYTES) {
+        return jsonOut_({ ok: false, error: 'Metadata snapshot exceeds maximum allowed size' });
+      }
+      var rawMeta = metaObj.getBlob().getDataAsString('UTF-8');
       return jsonOut_({
         ok: true,
         found: true,
@@ -313,11 +461,9 @@ function doPost(e) {
     }
 
     if (action === 'list_archives') {
-      var listCanonical = body.auth.timestamp + '.list_archives.' + rootFolderName;
-      var listCheck = verifyHmac_(body.auth, listCanonical);
-      if (!listCheck.ok) return jsonOut_(listCheck);
-
-      var rootL = findFolder_(DriveApp.getRootFolder(), rootFolderName);
+      var pinnedL = resolvePinnedRootFolder_(requestedRootFolderName, false);
+      if (!pinnedL.ok) return jsonOut_({ ok: false, error: pinnedL.error });
+      var rootL = pinnedL.folder;
       if (!rootL) {
         return jsonOut_({ ok: true, total: 0, items: [], remaining: 0 });
       }
@@ -338,18 +484,33 @@ function doPost(e) {
 
     if (action === 'get_archive') {
       var jsonFileId = String(body.jsonFileId || '');
-      var gaCanonical = body.auth.timestamp + '.get_archive.' + jsonFileId;
-      var gaCheck = verifyHmac_(body.auth, gaCanonical);
-      if (!gaCheck.ok) return jsonOut_(gaCheck);
       if (!jsonFileId) return jsonOut_({ ok: false, error: 'Missing jsonFileId' });
 
+      // Enforce strict containment inside the server-pinned archive rootFolder
+      var pinnedGA = resolvePinnedRootFolder_(requestedRootFolderName, false);
+      if (!pinnedGA.ok) return jsonOut_({ ok: false, error: pinnedGA.error });
+      var rootGA = pinnedGA.folder;
+      if (!rootGA) {
+        return jsonOut_({ ok: false, error: 'Archive root folder not found' });
+      }
+      var rootId = rootGA.getId();
+
       var jsonFile = DriveApp.getFileById(jsonFileId);
+      if (!isDescendantOf_(jsonFile, rootId)) {
+        return jsonOut_({ ok: false, error: 'Access denied: file outside archive root folder' });
+      }
+      if (jsonFile.getSize() > MAX_JSON_FILE_BYTES) {
+        return jsonOut_({ ok: false, error: 'Archive JSON exceeds maximum allowed size' });
+      }
       var metadata = JSON.parse(jsonFile.getBlob().getDataAsString('UTF-8'));
 
       var emlBase64 = null;
       if (body.emlFileId) {
         try {
           var emlFile = DriveApp.getFileById(String(body.emlFileId));
+          if (!isDescendantOf_(emlFile, rootId)) {
+            return jsonOut_({ ok: false, error: 'Access denied: emlFileId outside archive root folder' });
+          }
           if (emlFile.getSize() <= MAX_RESTORE_ATTACHMENT_BYTES) {
             emlBase64 = Utilities.base64Encode(emlFile.getBlob().getBytes());
           }
@@ -360,6 +521,9 @@ function doPost(e) {
       if (body.folderId && metadata && metadata.messageId) {
         try {
           var leaf = DriveApp.getFolderById(String(body.folderId));
+          if (!isDescendantOf_(leaf, rootId)) {
+            return jsonOut_({ ok: false, error: 'Access denied: folderId outside archive root folder' });
+          }
           var attSub = findFolder_(leaf, 'attachments');
           if (attSub) {
             var shortPrefix = String(metadata.messageId).replace(/^msg_/, '').slice(0, 8) + '_';
@@ -391,11 +555,11 @@ function doPost(e) {
       });
     }
 
-    return jsonOut_({ ok: false, error: 'Unsupported action: ' + String(action) });
-  } catch (err) {
+    return jsonOut_({ ok: false, error: 'Unsupported action' });
+  } catch (_err) {
     return jsonOut_({
       ok: false,
-      error: err && err.message ? String(err.message) : 'Unexpected Apps Script error',
+      error: 'Unexpected Apps Script error',
     });
   }
 }

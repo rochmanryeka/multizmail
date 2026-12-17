@@ -36,7 +36,12 @@ export function createLabelAndContactRoutes(db: DbClient): Hono {
   });
 
   app.post('/labels', async (c) => {
-    const raw = await c.req.json();
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      return c.json({ error: 'INVALID_JSON' }, 400);
+    }
     const parsed = createLabelSchema.safeParse(raw);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
@@ -64,7 +69,12 @@ export function createLabelAndContactRoutes(db: DbClient): Hono {
       .get(id) as { id: string; name: string; color: string } | undefined;
     if (!existing) return c.json({ error: 'NOT_FOUND' }, 404);
 
-    const raw = await c.req.json();
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      return c.json({ error: 'INVALID_JSON' }, 400);
+    }
     const parsed = updateLabelSchema.safeParse(raw);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);

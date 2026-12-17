@@ -1,5 +1,11 @@
 import PostalMime from 'postal-mime';
-import type { AuthResults, AuthVerdict, EmailAddress } from '@multibiz/shared';
+import {
+  extractTrustedAuthenticationResults,
+  parseTrustedAuthenticationResults,
+  sanitizeMimeType,
+  type AuthResults,
+  type EmailAddress,
+} from '@multibiz/shared';
 import { deleteBlob, putBlob } from './blobs.js';
 import {
   cleanMessageId,
@@ -13,69 +19,13 @@ import {
   type IncomingEmailMessage,
 } from './types.js';
 
-const VALID_VERDICTS = new Set<AuthVerdict>([
-  'pass',
-  'fail',
-  'softfail',
-  'neutral',
-  'none',
-  'unknown',
-]);
-
-function isTrustedAuthServId(authServId: string): boolean {
-  const id = authServId.trim().toLowerCase().replace(/\.$/, '');
-  return (
-    id === 'mx.cloudflare.net' ||
-    id === 'cloudflare.net' ||
-    id.endsWith('.mx.cloudflare.net') ||
-    id.endsWith('.cloudflare.net') ||
-    id === 'cloudflare'
-  );
-}
-
 /**
- * Parses RFC 8601 Authentication-Results strictly from trusted Cloudflare MTA headers
- * and strips parenthesized comments so senders cannot forge SPF/DKIM/DMARC verdicts.
+ * Parses RFC 8601 Authentication-Results strictly from the topmost trusted Cloudflare MTA header.
  */
 export function parseAuthenticationResults(
   rawHeader: string | string[] | undefined,
 ): AuthResults {
-  const candidates = Array.isArray(rawHeader)
-    ? rawHeader
-    : rawHeader
-      ? [rawHeader]
-      : [];
-
-  const trustedHeader = candidates.find((hdr) => {
-    const semiIdx = hdr.indexOf(';');
-    if (semiIdx <= 0) return false;
-    const authServId = hdr.slice(0, semiIdx).replace(/\([^)]*\)/g, '').trim();
-    return isTrustedAuthServId(authServId);
-  });
-
-  const result: AuthResults = {
-    spf: 'unknown',
-    dkim: 'unknown',
-    dmarc: 'unknown',
-    rawHeader: trustedHeader,
-  };
-  if (!trustedHeader) return result;
-
-  // Strip RFC 5322 comments and inspect clauses after authserv-id
-  const withoutComments = trustedHeader
-    .slice(trustedHeader.indexOf(';') + 1)
-    .replace(/\([^)]*\)/g, ' ');
-
-  const extract = (key: 'spf' | 'dkim' | 'dmarc'): AuthVerdict => {
-    const match = new RegExp(`(?:^|[;\\s])${key}\\s*=\\s*([a-zA-Z]+)`, 'i').exec(withoutComments);
-    const val = match?.[1]?.toLowerCase() as AuthVerdict | undefined;
-    return val && VALID_VERDICTS.has(val) ? val : 'unknown';
-  };
-
-  result.spf = extract('spf');
-  result.dkim = extract('dkim');
-  result.dmarc = extract('dmarc');
-  return result;
+  return parseTrustedAuthenticationResults(rawHeader);
 }
 
 function extractDomain(address: string): string | null {
@@ -305,13 +255,9 @@ export async function handleCloudInboundEmail(
   const inReplyTo = cleanMessageId(parsed.inReplyTo ?? getHeader('in-reply-to'));
   const references = parseReferencesHeader(parsed.references ?? getHeader('references')).slice(-25);
 
-  const authHeaderCandidates: string[] = [];
-  const edgeAuthHdr = message.headers.get('authentication-results');
-  if (edgeAuthHdr) authHeaderCandidates.push(edgeAuthHdr);
-  const parsedAuthHdr = headersMap['authentication-results'];
-  if (Array.isArray(parsedAuthHdr)) authHeaderCandidates.push(...parsedAuthHdr);
-  else if (typeof parsedAuthHdr === 'string') authHeaderCandidates.push(parsedAuthHdr);
-  const authResults = parseAuthenticationResults(authHeaderCandidates);
+  // Parse Authentication-Results strictly from raw MIME headers ABOVE the first external
+  // Received hop (never use Fetch message.headers.get() which concatenates untrusted headers).
+  const authResults = extractTrustedAuthenticationResults(parsed.headers);
 
   let headersJsonStr = JSON.stringify(headersMap);
   if (headersJsonStr.length > MAX_HEADERS_JSON_CHARS) {
@@ -353,19 +299,20 @@ export async function handleCloudInboundEmail(
           : new Uint8Array(att.content);
 
     const blobKey = `att/${messageId}/${attId}_${safeName}`;
+    const safeMime = sanitizeMimeType(att.mimeType);
     try {
       const storageMode = await putBlob(
         env,
         blobKey,
         bytes,
-        att.mimeType || 'application/octet-stream',
+        safeMime,
       );
       writtenBlobs.push({ key: blobKey, mode: storageMode });
       const cleanCid = att.contentId ? att.contentId.replace(/^<|>$/g, '').trim() : null;
       savedAttachments.push({
         id: attId,
         filename: safeName,
-        mimeType: att.mimeType || 'application/octet-stream',
+        mimeType: safeMime,
         sizeBytes: bytes.byteLength,
         contentId: cleanCid,
         isInline: att.disposition === 'inline' || Boolean(cleanCid) ? 1 : 0,

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { PenSquare, RefreshCw, Search, Settings, X } from 'lucide-react';
 import type { BusinessDTO } from '@multibiz/shared';
 
@@ -23,6 +23,21 @@ export function CommandPalette(props: CommandPaletteProps) {
     onOpenSettings,
   } = props;
   const [filter, setFilter] = useState('');
+
+  useEffect(() => {
+    if (!open) {
+      setFilter('');
+      return;
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
 
   if (!open) return null;
 

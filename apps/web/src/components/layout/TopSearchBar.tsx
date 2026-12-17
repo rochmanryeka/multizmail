@@ -229,7 +229,7 @@ export function TopSearchBar(props: TopSearchBarProps) {
           <Settings className="h-[19px] w-[19px]" strokeWidth={1.75} />
         </button>
 
-        {appMode === 'cloud' && onLogout && (
+        {onLogout && (
           <button
             type="button"
             onClick={onLogout}

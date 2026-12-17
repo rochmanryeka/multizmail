@@ -23,6 +23,9 @@ function jsonResponse(data: unknown, status = 200): Response {
     headers: {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'x-frame-options': 'DENY',
+      'referrer-policy': 'no-referrer',
     },
   });
 }
@@ -152,7 +155,12 @@ export async function handleFetch(request: Request, env: Env): Promise<Response>
 
   const rawMatch = /^\/api\/edge\/raw\/([^/]+)$/.exec(pathname);
   if (request.method === 'GET' && rawMatch?.[1]) {
-    const edgeId = decodeURIComponent(rawMatch[1]);
+    let edgeId: string;
+    try {
+      edgeId = decodeURIComponent(rawMatch[1]);
+    } catch {
+      return jsonResponse({ error: 'INVALID_EDGE_ID' }, 400);
+    }
     const row = await env.EDGE_DB.prepare(`SELECT * FROM edge_queue WHERE edge_id = ?`)
       .bind(edgeId)
       .first<EdgeQueueRow>();
@@ -177,6 +185,10 @@ export async function handleFetch(request: Request, env: Env): Promise<Response>
         'content-type': 'message/rfc822',
         'content-length': String(bytes.byteLength),
         'cache-control': 'no-store',
+        'content-security-policy': "default-src 'none'; sandbox",
+        'x-content-type-options': 'nosniff',
+        'x-frame-options': 'DENY',
+        'referrer-policy': 'no-referrer',
       },
     });
   }

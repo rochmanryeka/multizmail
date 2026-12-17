@@ -1,4 +1,5 @@
 import {
+  sanitizeMimeType,
   stripHeaderCrlf,
   validateSafeHttpsUrl,
   type CustomHttpPayloadFormat,
@@ -32,7 +33,8 @@ export interface CloudOutboundEmail {
 export function formatAddr(addr: EmailAddress): string {
   const clean = addr.address.trim();
   if (!addr.name?.trim()) return clean;
-  return `"${addr.name.trim().replace(/["\r\n]/g, '')}" <${clean}>`;
+  const safeName = addr.name.trim().replace(/[\\"\r\n]/g, '');
+  return safeName ? `"${safeName}" <${clean}>` : clean;
 }
 
 export function htmlToPlainText(html: string): string {
@@ -73,20 +75,21 @@ function buildCustomHeaders(email: CloudOutboundEmail): Record<string, string> {
 }
 
 function buildBrevoPayload(email: CloudOutboundEmail): Record<string, unknown> {
+  const cleanName = (n?: string) => (n ? stripHeaderCrlf(n) || undefined : undefined);
   const payload: Record<string, unknown> = {
     sender: {
       email: email.from.address,
-      name: email.from.name || email.from.address,
+      name: cleanName(email.from.name) || email.from.address,
     },
-    to: email.to.map((r) => ({ email: r.address, name: r.name })),
+    to: email.to.map((r) => ({ email: r.address, name: cleanName(r.name) })),
     subject: email.subject,
     htmlContent: email.html,
     textContent: email.text,
     headers: buildCustomHeaders(email),
   };
-  if (email.replyTo) payload.replyTo = { email: email.replyTo };
-  if (email.cc.length > 0) payload.cc = email.cc.map((r) => ({ email: r.address, name: r.name }));
-  if (email.bcc.length > 0) payload.bcc = email.bcc.map((r) => ({ email: r.address, name: r.name }));
+  if (email.replyTo) payload.replyTo = { email: stripHeaderCrlf(email.replyTo) };
+  if (email.cc.length > 0) payload.cc = email.cc.map((r) => ({ email: r.address, name: cleanName(r.name) }));
+  if (email.bcc.length > 0) payload.bcc = email.bcc.map((r) => ({ email: r.address, name: cleanName(r.name) }));
   if (email.attachments.length > 0) {
     payload.attachment = email.attachments.map((a) => ({
       name: a.filename,
@@ -105,7 +108,7 @@ function buildSmtp2goPayload(
     value,
   }));
   if (email.replyTo) {
-    customHeaders.push({ header: 'Reply-To', value: email.replyTo });
+    customHeaders.push({ header: 'Reply-To', value: stripHeaderCrlf(email.replyTo) });
   }
 
   const payload: Record<string, unknown> = {
@@ -123,7 +126,7 @@ function buildSmtp2goPayload(
     payload.attachments = email.attachments.map((a) => ({
       filename: a.filename,
       fileblob: encodeBytesToBase64(a.bytes),
-      mimetype: a.mimeType,
+      mimetype: sanitizeMimeType(a.mimeType),
     }));
   }
   return payload;
@@ -164,7 +167,7 @@ function buildStandardPayload(email: CloudOutboundEmail): Record<string, unknown
     headers: buildCustomHeaders(email),
     attachments: email.attachments.map((a) => ({
       filename: a.filename,
-      mimeType: a.mimeType,
+      mimeType: sanitizeMimeType(a.mimeType),
       contentBase64: encodeBytesToBase64(a.bytes),
     })),
   };

@@ -43,7 +43,7 @@ interface FloatingComposerProps {
   initial: ComposerInitialState;
   businesses: BusinessDTO[];
   onClose: () => void;
-  onSend: (req: SendEmailRequest, fromEmail: string) => Promise<void>;
+  onSend: (req: SendEmailRequest, fromEmail: string, attachments: AttachmentDTO[]) => Promise<void>;
   onDraftChanged: () => void;
 }
 
@@ -53,7 +53,23 @@ const SIG_MARKER_END = '<!--multibiz-sig-end-->';
 function replaceSignatureBlock(html: string, newSigHtml: string): string {
   const cleanSig = newSigHtml.trim()
     ? DOMPurify.sanitize(newSigHtml, {
-        FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'meta', 'base'],
+        USE_PROFILES: { html: true },
+        FORBID_TAGS: [
+          'script',
+          'iframe',
+          'object',
+          'embed',
+          'form',
+          'input',
+          'button',
+          'meta',
+          'base',
+          'style',
+          'link',
+          'svg',
+          'math',
+        ],
+        FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'formaction', 'xlink:href'],
         ALLOW_DATA_ATTR: false,
       })
     : '';
@@ -265,6 +281,7 @@ export function FloatingComposer(props: FloatingComposerProps) {
           attachmentIds: attachments.map((a) => a.id),
         },
         activeEntry?.identity.email ?? '',
+        attachments,
       );
       onClose();
     } catch (err) {

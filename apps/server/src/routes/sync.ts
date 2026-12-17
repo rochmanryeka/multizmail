@@ -70,10 +70,69 @@ export function createSyncRoutes(options: {
     });
   });
 
+const MAX_WEBHOOK_BODY_BYTES = 4096;
+
+async function readBoundedText(
+  req: Request,
+  maxBytes: number,
+): Promise<{ ok: true; text: string } | { ok: false }> {
+  const contentLength = Number(req.headers.get('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    return { ok: false };
+  }
+  const body = req.body;
+  if (!body) {
+    return { ok: true, text: '' };
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder().decode(combined) };
+}
+
   app.post('/webhooks/edge-push', async (c) => {
-    const rawBody = await c.req.text();
     const tsHeader = c.req.header('x-edge-timestamp');
     const sigHeader = c.req.header('x-edge-signature');
+
+    // Fast-fail missing/stale headers BEFORE reading request body to prevent memory DoS
+    if (!webhookSecret) {
+      return c.json({ error: 'UNAUTHORIZED', message: 'Webhook secret not configured' }, 401);
+    }
+    if (!tsHeader || !sigHeader) {
+      return c.json({ error: 'UNAUTHORIZED', message: 'Missing signature headers' }, 401);
+    }
+    const tsSec = Number(tsHeader);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!Number.isFinite(tsSec) || tsSec <= 0 || Math.abs(nowSec - tsSec) > ANTI_REPLAY_WINDOW_SEC) {
+      return c.json({ error: 'UNAUTHORIZED', message: 'Timestamp outside anti-replay window' }, 401);
+    }
+
+    const bounded = await readBoundedText(c.req.raw, MAX_WEBHOOK_BODY_BYTES);
+    if (!bounded.ok) {
+      return c.json({ error: 'PAYLOAD_TOO_LARGE', message: 'Webhook payload exceeds 4 KB limit' }, 413);
+    }
+    const rawBody = bounded.text;
 
     const check = verifyWebhookSignature(webhookSecret, tsHeader, sigHeader, rawBody);
     if (!check.ok) {

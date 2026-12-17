@@ -356,4 +356,25 @@ describe('Cloudflare Edge Worker', () => {
     expect(row?.push_attempts).toBe(1);
     expect(row?.last_push_error).toBe('HTTP 502');
   });
+
+  it('sets strict security headers and handles malformed percent-encoded edgeId safely', async () => {
+    const mockD1 = createMockD1();
+    const env: Env = {
+      EDGE_DB: mockD1.db,
+      STORAGE_MODE: 'd1_only',
+      EDGE_SYNC_TOKEN: SYNC_TOKEN,
+    };
+
+    const health = await handleFetch(new Request('https://edge.test/api/edge/health'), env);
+    expect(health.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(health.headers.get('x-frame-options')).toBe('DENY');
+
+    const badPct = await handleFetch(
+      new Request('https://edge.test/api/edge/raw/%E0%A4%A', {
+        headers: { Authorization: `Bearer ${SYNC_TOKEN}` },
+      }),
+      env,
+    );
+    expect(badPct.status).toBe(400);
+  });
 });

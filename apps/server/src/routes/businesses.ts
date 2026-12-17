@@ -31,6 +31,16 @@ function slugify(name: string): string {
   return s.length >= 2 ? s : `biz-${crypto.randomBytes(2).toString('hex')}`;
 }
 
+async function readJsonBody(
+  req: Request,
+): Promise<{ ok: true; data: unknown } | { ok: false }> {
+  try {
+    return { ok: true, data: await req.json() };
+  } catch {
+    return { ok: false };
+  }
+}
+
 function summarizeProvider(
   row: {
     id: string;
@@ -264,8 +274,9 @@ export function createBusinessRoutes(options: {
   });
 
   app.post('/businesses', async (c) => {
-    const raw = await c.req.json();
-    const parsed = createBusinessSchema.safeParse(raw);
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = createBusinessSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
@@ -336,14 +347,16 @@ export function createBusinessRoutes(options: {
       if (msg.includes('UNIQUE')) {
         return c.json({ error: 'CONFLICT', message: 'Business slug, domain, or email already exists' }, 409);
       }
-      return c.json({ error: 'INTERNAL_ERROR', message: msg }, 500);
+      console.error('[businesses POST error]', msg);
+      return c.json({ error: 'INTERNAL_ERROR', message: 'Failed to create business' }, 500);
     }
   });
 
   app.patch('/businesses/:id', async (c) => {
     const id = c.req.param('id');
-    const raw = await c.req.json();
-    const parsed = updateBusinessSchema.safeParse(raw);
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = updateBusinessSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
@@ -430,8 +443,9 @@ export function createBusinessRoutes(options: {
     const biz = db.prepare(`SELECT id FROM businesses WHERE id = ?`).get(businessId);
     if (!biz) return c.json({ error: 'NOT_FOUND' }, 404);
 
-    const raw = await c.req.json();
-    const parsed = createIdentityInputSchema.safeParse(raw);
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = createIdentityInputSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
@@ -478,7 +492,8 @@ export function createBusinessRoutes(options: {
       if (msg.includes('UNIQUE')) {
         return c.json({ error: 'CONFLICT', message: 'Identity email already exists' }, 409);
       }
-      return c.json({ error: 'INTERNAL_ERROR', message: msg }, 500);
+      console.error('[identities POST error]', msg);
+      return c.json({ error: 'INTERNAL_ERROR', message: 'Failed to create identity' }, 500);
     }
   });
 
@@ -497,8 +512,9 @@ export function createBusinessRoutes(options: {
       | undefined;
     if (!existing) return c.json({ error: 'NOT_FOUND' }, 404);
 
-    const raw = await c.req.json();
-    const parsed = updateIdentityInputSchema.safeParse(raw);
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = updateIdentityInputSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
@@ -543,8 +559,9 @@ export function createBusinessRoutes(options: {
     const biz = db.prepare(`SELECT id FROM businesses WHERE id = ?`).get(businessId);
     if (!biz) return c.json({ error: 'NOT_FOUND' }, 404);
 
-    const raw = await c.req.json();
-    const parsed = upsertProviderSchema.safeParse(raw);
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = upsertProviderSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
