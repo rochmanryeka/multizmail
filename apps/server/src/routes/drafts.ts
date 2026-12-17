@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Hono } from 'hono';
 import {
+  sanitizeMimeType,
   sendEmailRequestSchema,
   upsertDraftSchema,
   type AttachmentDTO,
@@ -18,6 +19,16 @@ function safeJson<T>(raw: string, fallback: T): T {
     return JSON.parse(raw) as T;
   } catch {
     return fallback;
+  }
+}
+
+async function readJsonBody(
+  req: Request,
+): Promise<{ ok: true; data: unknown } | { ok: false }> {
+  try {
+    return { ok: true, data: await req.json() };
+  } catch {
+    return { ok: false };
   }
 }
 
@@ -99,13 +110,47 @@ export function createDraftAndSendRoutes(options: {
   });
 
   app.post('/drafts', async (c) => {
-    const raw = await c.req.json();
-    const parsed = upsertDraftSchema.safeParse(raw);
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = upsertDraftSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
 
     const d = parsed.data;
+    // Enforce strict multi-business isolation: identity & thread must belong to businessId
+    const validIdentity = db
+      .prepare(`SELECT id FROM identities WHERE id = ? AND business_id = ?`)
+      .get(d.identityId, d.businessId);
+    if (!validIdentity) {
+      return c.json(
+        { error: 'BAD_REQUEST', message: 'Selected identity does not belong to the specified business' },
+        400,
+      );
+    }
+    if (d.threadId) {
+      const validThread = db
+        .prepare(`SELECT id FROM threads WHERE id = ? AND business_id = ?`)
+        .get(d.threadId, d.businessId);
+      if (!validThread) {
+        return c.json(
+          { error: 'BAD_REQUEST', message: 'Selected thread does not belong to the specified business' },
+          400,
+        );
+      }
+    }
+    if (d.replyToMessageId) {
+      const validParent = db
+        .prepare(`SELECT id FROM messages WHERE id = ? AND business_id = ?`)
+        .get(d.replyToMessageId, d.businessId);
+      if (!validParent) {
+        return c.json(
+          { error: 'BAD_REQUEST', message: 'Selected reply-to message does not belong to the specified business' },
+          400,
+        );
+      }
+    }
+
     const id = `drf_${crypto.randomUUID()}`;
     const now = new Date().toISOString();
 
@@ -152,16 +197,66 @@ export function createDraftAndSendRoutes(options: {
 
   app.patch('/drafts/:id', async (c) => {
     const id = c.req.param('id');
-    const existing = db.prepare(`SELECT id FROM drafts WHERE id = ?`).get(id);
+    const existing = db
+      .prepare(`SELECT id, business_id FROM drafts WHERE id = ?`)
+      .get(id) as { id: string; business_id: string } | undefined;
     if (!existing) return c.json({ error: 'NOT_FOUND' }, 404);
 
-    const raw = await c.req.json();
-    const parsed = upsertDraftSchema.safeParse(raw);
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = upsertDraftSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
 
     const d = parsed.data;
+    const validIdentity = db
+      .prepare(`SELECT id FROM identities WHERE id = ? AND business_id = ?`)
+      .get(d.identityId, d.businessId);
+    if (!validIdentity) {
+      return c.json(
+        { error: 'BAD_REQUEST', message: 'Selected identity does not belong to the specified business' },
+        400,
+      );
+    }
+    if (d.threadId) {
+      const validThread = db
+        .prepare(`SELECT id FROM threads WHERE id = ? AND business_id = ?`)
+        .get(d.threadId, d.businessId);
+      if (!validThread) {
+        return c.json(
+          { error: 'BAD_REQUEST', message: 'Selected thread does not belong to the specified business' },
+          400,
+        );
+      }
+    }
+    if (d.replyToMessageId) {
+      const validParent = db
+        .prepare(`SELECT id FROM messages WHERE id = ? AND business_id = ?`)
+        .get(d.replyToMessageId, d.businessId);
+      if (!validParent) {
+        return c.json(
+          { error: 'BAD_REQUEST', message: 'Selected reply-to message does not belong to the specified business' },
+          400,
+        );
+      }
+    }
+    // Prevent cross-business attachment exfiltration by blocking business_id mutation when attachments exist
+    if (d.businessId !== existing.business_id) {
+      const attCount = db
+        .prepare(`SELECT COUNT(*) AS cnt FROM attachments WHERE draft_id = ?`)
+        .get(id) as { cnt: number };
+      if (attCount.cnt > 0) {
+        return c.json(
+          {
+            error: 'FORBIDDEN_BUSINESS_CHANGE',
+            message: 'Cannot change draft business while attachments are attached',
+          },
+          403,
+        );
+      }
+    }
+
     const now = new Date().toISOString();
     db.prepare(
       `UPDATE drafts
@@ -193,6 +288,18 @@ export function createDraftAndSendRoutes(options: {
     const existing = db.prepare(`SELECT id FROM drafts WHERE id = ?`).get(draftId);
     if (!existing) return c.json({ error: 'NOT_FOUND' }, 404);
 
+    // Reject obviously oversized multipart bodies before buffering into memory
+    const contentLength = Number(c.req.header('content-length'));
+    if (Number.isFinite(contentLength) && contentLength > maxBytes + 256 * 1024) {
+      return c.json(
+        {
+          error: 'PAYLOAD_TOO_LARGE',
+          message: `Total attachment size exceeds ${maxOutboundAttachmentMb} MB limit`,
+        },
+        413,
+      );
+    }
+
     const formData = await c.req.formData();
     const fileEntry = formData.get('file');
     if (!(fileEntry instanceof File)) {
@@ -216,6 +323,7 @@ export function createDraftAndSendRoutes(options: {
 
     const attId = `att_${crypto.randomUUID()}`;
     const safeName = sanitizeFilename(fileEntry.name);
+    const safeMime = sanitizeMimeType(fileEntry.type);
     const relPath = path.join('attachments', draftId, `${attId}_${safeName}`);
     const absPath = path.join(dataDir, relPath);
 
@@ -231,7 +339,7 @@ export function createDraftAndSendRoutes(options: {
       attId,
       draftId,
       safeName,
-      fileEntry.type || 'application/octet-stream',
+      safeMime,
       buf.byteLength,
       relPath,
     );
@@ -239,7 +347,7 @@ export function createDraftAndSendRoutes(options: {
     const dto: AttachmentDTO = {
       id: attId,
       filename: safeName,
-      mimeType: fileEntry.type || 'application/octet-stream',
+      mimeType: safeMime,
       sizeBytes: buf.byteLength,
       contentId: null,
       isInline: false,
@@ -273,8 +381,9 @@ export function createDraftAndSendRoutes(options: {
   // --- Send & Undo-Send ---
 
   app.post('/send', async (c) => {
-    const raw = await c.req.json();
-    const parsed = sendEmailRequestSchema.safeParse(raw);
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = sendEmailRequestSchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }

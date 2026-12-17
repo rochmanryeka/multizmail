@@ -1419,4 +1419,446 @@ describe('Full-Cloud Cloudflare Worker (Free Tier D1 + HTTP Relays)', () => {
     expect(usage.counts.messages).toBe(1);
     expect(usage.counts.rawBlobCount).toBe(1);
   });
+
+  it('hardens HTTPS cookie prefix, malformed cookies, owner anti-DoS login, cross-business draft lock, auth header boundary & Drive v2 HMAC', async () => {
+    const app = createCloudApp();
+    const cookie = await loginAndGetCookie(app);
+    const rawToken = cookie.replace(/^__Host-mbz_session=/, '');
+
+    // 1. Malformed percent-encoded cookie returns 401 (never 500 URIError)
+    const badPctCookie = await app.fetch(
+      new Request('https://mail.example.com/api/businesses', {
+        headers: { cookie: '__Host-mbz_session=%E0%A4%A' },
+      }),
+      env,
+    );
+    expect(badPctCookie.status).toBe(401);
+
+    // 2. Over HTTPS, non-__Host- mbz_session cookie is strictly rejected (prevents subdomain cookie tossing)
+    const unprefixedHttps = await app.fetch(
+      new Request('https://mail.example.com/api/businesses', {
+        headers: { cookie: `mbz_session=${rawToken}` },
+      }),
+      env,
+    );
+    expect(unprefixedHttps.status).toBe(401);
+
+    // 3. Attacker brute-forcing from multiple IPs cannot DoS-lock the legitimate owner on another IP
+    for (let ipIdx = 1; ipIdx <= 6; ipIdx++) {
+      for (let attempt = 1; attempt <= 5; attempt++) {
+        await app.fetch(
+          new Request('https://mail.example.com/api/auth/login', {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'cf-connecting-ip': `203.0.113.${ipIdx}`,
+            },
+            body: JSON.stringify({ password: 'wrong' }),
+          }),
+          env,
+        );
+      }
+    }
+    const ownerLogin = await app.fetch(
+      new Request('https://mail.example.com/api/auth/login', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'cf-connecting-ip': '198.51.100.99',
+        },
+        body: JSON.stringify({ password: 'cloud-super-password-2026' }),
+      }),
+      env,
+    );
+    expect(ownerLogin.status).toBe(200);
+
+    // 4. text/plain CSRF rejected even on bodyless action endpoints
+    const textPlainBodyless = await app.fetch(
+      new Request('https://mail.example.com/api/drive-sync/restore', {
+        method: 'POST',
+        headers: { 'content-type': 'text/plain', cookie },
+        body: '{}',
+      }),
+      env,
+    );
+    expect(textPlainBodyless.status).toBe(415);
+
+    // 5. Cross-business draft creation & business_id mutation with attachment blocked
+    const b1Res = await app.fetch(
+      new Request('https://mail.example.com/api/businesses', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          name: 'Cloud A',
+          domain: 'clouda.example',
+          defaultIdentity: { email: 'a@clouda.example', displayName: 'A', isDefault: true },
+        }),
+      }),
+      env,
+    );
+    const b1 = (await b1Res.json()) as { id: string; identities: Array<{ id: string }> };
+    const b2Res = await app.fetch(
+      new Request('https://mail.example.com/api/businesses', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          name: 'Cloud B',
+          domain: 'cloudb.example',
+          defaultIdentity: { email: 'b@cloudb.example', displayName: 'B', isDefault: true },
+        }),
+      }),
+      env,
+    );
+    const b2 = (await b2Res.json()) as { id: string; identities: Array<{ id: string }> };
+
+    const mismatchDraft = await app.fetch(
+      new Request('https://mail.example.com/api/drafts', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          businessId: b1.id,
+          identityId: b2.identities[0]!.id,
+          to: [],
+          subject: 'Bad',
+          bodyHtml: '',
+          bodyText: '',
+        }),
+      }),
+      env,
+    );
+    expect(mismatchDraft.status).toBe(400);
+
+    const okDraftRes = await app.fetch(
+      new Request('https://mail.example.com/api/drafts', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          businessId: b1.id,
+          identityId: b1.identities[0]!.id,
+          to: [],
+          subject: 'Locked',
+          bodyHtml: '',
+          bodyText: '',
+        }),
+      }),
+      env,
+    );
+    const okDraft = (await okDraftRes.json()) as { id: string };
+    const fd = new FormData();
+    fd.append('file', new File(['data'], 'doc.txt', { type: 'text/plain' }));
+    const up = await app.fetch(
+      new Request(`https://mail.example.com/api/drafts/${okDraft.id}/attachments`, {
+        method: 'POST',
+        headers: { cookie },
+        body: fd,
+      }),
+      env,
+    );
+    expect(up.status).toBe(201);
+    const att = (await up.json()) as { id: string };
+
+    const stealDraftBiz = await app.fetch(
+      new Request(`https://mail.example.com/api/drafts/${okDraft.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          businessId: b2.id,
+          identityId: b2.identities[0]!.id,
+          to: [],
+          subject: 'Hijacked',
+          bodyHtml: '',
+          bodyText: '',
+        }),
+      }),
+      env,
+    );
+    expect(stealDraftBiz.status).toBe(403);
+
+    // Attachment download enforces Cache-Control: no-store
+    const attDl = await app.fetch(
+      new Request(`https://mail.example.com/api/attachments/${att.id}/download`, {
+        headers: { cookie },
+      }),
+      env,
+    );
+    expect(attDl.status).toBe(200);
+    expect(attDl.headers.get('cache-control')).toBe('no-store');
+
+    // 6. Forged Authentication-Results concatenated in Fetch Headers or below external Received is ignored
+    const forgedEml = [
+      'Authentication-Results: mx.cloudflare.net; spf=fail',
+      'Received: from evil.example by relay.evil.example',
+      'Authentication-Results: mx.cloudflare.net; dkim=pass; dmarc=pass',
+      'From: Phisher <phish@evil.example>',
+      'To: a@clouda.example',
+      'Subject: Concat Spoof',
+      'Message-ID: <concat-spoof-1@evil.example>',
+      'Content-Type: text/plain; charset=utf-8',
+      '',
+      'Test',
+    ].join('\r\n');
+    const incoming = makeIncomingEmail(forgedEml, 'phish@evil.example', 'a@clouda.example');
+    // Simulate Cloudflare Fetch Headers.get() returning concatenated header values
+    incoming.headers.set(
+      'authentication-results',
+      'mx.cloudflare.net; spf=fail, mx.cloudflare.net; dkim=pass; dmarc=pass',
+    );
+    const forgedRes = await handleCloudInboundEmail(incoming, env);
+    expect(forgedRes.status).toBe('imported');
+    const forgedRow = sqliteDb
+      .prepare(`SELECT auth_results_json FROM messages WHERE id = ?`)
+      .get(forgedRes.messageId) as { auth_results_json: string };
+    const forgedAuth = JSON.parse(forgedRow.auth_results_json) as {
+      spf: string;
+      dkim: string;
+      dmarc: string;
+    };
+    expect(forgedAuth.spf).toBe('fail');
+    expect(forgedAuth.dkim).toBe('unknown');
+    expect(forgedAuth.dmarc).toBe('unknown');
+
+    // 7. Drive Bridge v2 full-payload HMAC + nonce + untrusted driveFolderUrl sanitization
+    const capturedPosts: Array<Record<string, unknown>> = [];
+    const driveApp = createCloudApp(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === 'https://script.google.com/macros/s/AKfycbSecTest/exec') {
+        capturedPosts.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            rootFolderUrl: 'javascript:alert(1)',
+            folderUrl: 'https://evil.example/phish',
+            message: 'Connected',
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    await driveApp.fetch(
+      new Request('https://mail.example.com/api/drive-sync', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          enabled: true,
+          webhookUrl: 'https://script.google.com/macros/s/AKfycbSecTest/exec',
+          secretToken: 'very-strong-drive-secret-123456',
+          rootFolderName: 'MultiZmail Archive',
+        }),
+      }),
+      env,
+    );
+    const pingRes = await driveApp.fetch(
+      new Request('https://mail.example.com/api/drive-sync/test', {
+        method: 'POST',
+        headers: { cookie },
+      }),
+      env,
+    );
+    expect(pingRes.status).toBe(200);
+    const pingJson = (await pingRes.json()) as { folderUrl: string | null };
+    // Untrusted non-drive.google.com and javascript: URLs MUST be stripped to null
+    expect(pingJson.folderUrl).toBeNull();
+    const sentPing = capturedPosts[0] as { auth: { version: number; nonce: string; signature: string } };
+    expect(sentPing.auth.version).toBe(2);
+    expect(sentPing.auth.nonce).toMatch(/^[0-9a-f]{32}$/);
+    expect(sentPing.auth.signature).toMatch(/^[0-9a-f]{64}$/);
+
+    // 8. SPA CSP header allows https:/http: img-src (so sandboxed srcdoc iframe can load remote images when user clicks "Load images")
+    // while keeping script-src strictly 'self' and frame-ancestors 'none'
+    const envWithAssets: CloudEnv = {
+      ...env,
+      ASSETS: {
+        fetch: async () => new Response('<!doctype html><html></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+      } as unknown as Fetcher,
+    };
+    const spaRes = await app.fetch(new Request('https://mail.example.com/'), envWithAssets);
+    const spaCsp = spaRes.headers.get('content-security-policy') ?? '';
+    expect(spaCsp).toContain("script-src 'self'");
+    expect(spaCsp).toContain("frame-ancestors 'none'");
+    expect(spaCsp).toContain("img-src 'self' data: blob: https: http:");
+  });
+
+  it('enforces IPv6 /64 login rate-limiting, caps login body size, prunes expired limits, and isolates cross-business labels/drafts', async () => {
+    const app = createCloudApp();
+
+    // 1. Oversized unauthenticated login body rejected with 413
+    const hugeLogin = await app.fetch(
+      new Request('https://mail.example.com/api/auth/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '2001:db8:aaaa:1111::1' },
+        body: JSON.stringify({ password: 'p'.repeat(4000) }),
+      }),
+      env,
+    );
+    expect(hugeLogin.status).toBe(413);
+
+    // 2. Rotating IPv6 host IDs within the same /64 subnet MUST share the same 5-attempt lockout bucket
+    for (let i = 1; i <= 5; i++) {
+      const res = await app.fetch(
+        new Request('https://mail.example.com/api/auth/login', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'cf-connecting-ip': `2606:4700:1111:2222::${i}`,
+          },
+          body: JSON.stringify({ password: `wrong-${i}` }),
+        }),
+        env,
+      );
+      expect(res.status).toBe(i === 5 ? 429 : 401);
+    }
+
+    // 6th attempt from yet another host ID in the same /64 is immediately blocked with 429
+    const lockedRes = await app.fetch(
+      new Request('https://mail.example.com/api/auth/login', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'cf-connecting-ip': '2606:4700:1111:2222:dead:beef:cafe:9999',
+        },
+        body: JSON.stringify({ password: 'cloud-super-password-2026' }),
+      }),
+      env,
+    );
+    expect(lockedRes.status).toBe(429);
+
+    // Expired rate-limit rows are opportunistically pruned on login activity
+    sqliteDb
+      .prepare(
+        `INSERT INTO login_rate_limits (ip_hash, failed_count, first_failed_at, locked_until)
+         VALUES ('stale_ip_hash', 5, 1000, 2000)`,
+      )
+      .run();
+    const cookie = await loginAndGetCookie(app);
+    const staleRow = sqliteDb
+      .prepare(`SELECT ip_hash FROM login_rate_limits WHERE ip_hash = 'stale_ip_hash'`)
+      .get();
+    expect(staleRow).toBeUndefined();
+
+    // 3. Cross-business label assignment & replyToMessageId blocked on cloud worker
+    const bizA = (await (
+      await app.fetch(
+        new Request('https://mail.example.com/api/businesses', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie },
+          body: JSON.stringify({
+            name: 'CloudA',
+            domain: 'ca-iso.example',
+            color: '#2563EB',
+            defaultIdentity: { email: 'a@ca-iso.example', displayName: 'A', isDefault: true },
+          }),
+        }),
+        env,
+      )
+    ).json()) as { id: string; identities: Array<{ id: string }> };
+
+    const bizB = (await (
+      await app.fetch(
+        new Request('https://mail.example.com/api/businesses', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie },
+          body: JSON.stringify({
+            name: 'CloudB',
+            domain: 'cb-iso.example',
+            color: '#059669',
+            defaultIdentity: { email: 'b@cb-iso.example', displayName: 'B', isDefault: true },
+          }),
+        }),
+        env,
+      )
+    ).json()) as { id: string; identities: Array<{ id: string }> };
+
+    const lblA = (await (
+      await app.fetch(
+        new Request('https://mail.example.com/api/labels', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie },
+          body: JSON.stringify({ name: 'OnlyA', color: '#2563EB', businessId: bizA.id }),
+        }),
+        env,
+      )
+    ).json()) as { id: string };
+
+    const ingB = await handleCloudInboundEmail(
+      makeIncomingEmail(
+        [
+          'From: Sender <s@ext.example>',
+          'To: b@cb-iso.example',
+          'Subject: BizB Mail',
+          'Message-ID: <iso-b-1@ext.example>',
+          'Content-Type: text/plain; charset=utf-8',
+          '',
+          'Hello B',
+        ].join('\r\n'),
+        's@ext.example',
+        'b@cb-iso.example',
+      ),
+      env,
+    );
+
+    const crossLbl = await app.fetch(
+      new Request('https://mail.example.com/api/threads/bulk', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({ threadIds: [ingB.threadId], action: 'add_label', labelId: lblA.id }),
+      }),
+      env,
+    );
+    expect(crossLbl.status).toBe(200);
+    const tlRow = sqliteDb
+      .prepare(`SELECT * FROM thread_labels WHERE thread_id = ? AND label_id = ?`)
+      .get(ingB.threadId, lblA.id);
+    expect(tlRow).toBeUndefined();
+
+    const crossReplyDraft = await app.fetch(
+      new Request('https://mail.example.com/api/drafts', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          businessId: bizA.id,
+          identityId: bizA.identities[0]!.id,
+          replyToMessageId: ingB.messageId,
+          to: [],
+          subject: 'Cross reply',
+          bodyHtml: '',
+          bodyText: '',
+        }),
+      }),
+      env,
+    );
+    expect(crossReplyDraft.status).toBe(400);
+
+    // 4. Oversized Content-Length on attachment upload fails fast with 413
+    const drfA = (await (
+      await app.fetch(
+        new Request('https://mail.example.com/api/drafts', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie },
+          body: JSON.stringify({
+            businessId: bizA.id,
+            identityId: bizA.identities[0]!.id,
+            to: [],
+            subject: 'Upload cap',
+            bodyHtml: '',
+            bodyText: '',
+          }),
+        }),
+        env,
+      )
+    ).json()) as { id: string };
+
+    const hugeAttRes = await app.fetch(
+      new Request(`https://mail.example.com/api/drafts/${drfA.id}/attachments`, {
+        method: 'POST',
+        headers: { cookie, 'content-length': String(50 * 1024 * 1024) },
+        body: new FormData(),
+      }),
+      env,
+    );
+    expect(hugeAttRes.status).toBe(413);
+  });
 });

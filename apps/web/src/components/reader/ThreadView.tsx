@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertOctagon,
   Archive,
@@ -8,6 +8,7 @@ import {
   Code2,
   Download,
   Forward,
+  Inbox,
   Mail,
   Paperclip,
   Reply,
@@ -63,10 +64,39 @@ export function ThreadView(props: ThreadViewProps) {
     onReply,
   } = props;
 
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
+  const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
   const [labelMenuOpen, setLabelMenuOpen] = useState(false);
   const [originalModal, setOriginalModal] = useState<OriginalMessageDTO | null>(null);
   const [loadingOriginal, setLoadingOriginal] = useState(false);
+  const labelMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Reset per-thread UI state when switching conversations
+  useEffect(() => {
+    setExpandedOverrides({});
+    setLabelMenuOpen(false);
+  }, [thread?.id]);
+
+  // Dismiss label dropdown on outside click
+  useEffect(() => {
+    if (!labelMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (labelMenuRef.current && !labelMenuRef.current.contains(e.target as Node)) {
+        setLabelMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [labelMenuOpen]);
+
+  // Close Show Original modal on Escape
+  useEffect(() => {
+    if (!originalModal) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOriginalModal(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [originalModal]);
 
   if (isLoading) {
     return (
@@ -97,17 +127,29 @@ export function ThreadView(props: ThreadViewProps) {
   const appliedLabelIds = new Set(thread.labels.map((l) => l.id));
 
   const isExpanded = (msg: MessageDTO, idx: number) => {
-    if (expandedIds.has(msg.id)) return true;
+    const override = expandedOverrides[msg.id];
+    if (override !== undefined) return override;
     return idx === thread.messages.length - 1 || !msg.isRead;
   };
 
-  const toggleExpand = (id: string) => {
-    setExpandedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+  const toggleExpand = (msg: MessageDTO, idx: number) => {
+    const currentlyExpanded = isExpanded(msg, idx);
+    setExpandedOverrides((prev) => ({
+      ...prev,
+      [msg.id]: !currentlyExpanded,
+    }));
+  };
+
+  const isInTrashOrSpam = thread.folder === 'trash' || thread.folder === 'spam';
+  const handleDeleteClick = () => {
+    if (isInTrashOrSpam) {
+      if (!window.confirm('Permanently delete this conversation? This cannot be undone.')) {
+        return;
+      }
+      onBulkAction([thread.id], 'delete_forever');
+    } else {
+      onBulkAction([thread.id], 'trash');
+    }
   };
 
   const handleShowOriginal = async (messageId: string) => {
@@ -135,27 +177,42 @@ export function ThreadView(props: ThreadViewProps) {
               <ArrowLeft className="h-[18px] w-[18px]" strokeWidth={1.85} />
             </button>
           )}
+          {isInTrashOrSpam ? (
+            <button
+              type="button"
+              onClick={() => onBulkAction([thread.id], 'inbox')}
+              className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
+              title="Move to Inbox"
+            >
+              <Inbox className="h-[18px] w-[18px]" strokeWidth={1.75} />
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => onBulkAction([thread.id], 'archive')}
+                className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
+                title="Archive (e)"
+              >
+                <Archive className="h-[18px] w-[18px]" strokeWidth={1.75} />
+              </button>
+              <button
+                type="button"
+                onClick={() => onBulkAction([thread.id], 'spam')}
+                className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
+                title="Report spam"
+              >
+                <AlertOctagon className="h-[18px] w-[18px]" strokeWidth={1.75} />
+              </button>
+            </>
+          )}
           <button
             type="button"
-            onClick={() => onBulkAction([thread.id], 'archive')}
-            className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
-            title="Archive (e)"
-          >
-            <Archive className="h-[18px] w-[18px]" strokeWidth={1.75} />
-          </button>
-          <button
-            type="button"
-            onClick={() => onBulkAction([thread.id], 'spam')}
-            className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
-            title="Report spam"
-          >
-            <AlertOctagon className="h-[18px] w-[18px]" strokeWidth={1.75} />
-          </button>
-          <button
-            type="button"
-            onClick={() => onBulkAction([thread.id], 'trash')}
-            className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
-            title="Delete (#)"
+            onClick={handleDeleteClick}
+            className={`flex h-9 w-9 items-center justify-center rounded-full hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer ${
+              isInTrashOrSpam ? 'text-red-600 dark:text-red-400' : 'text-[var(--ink-secondary)]'
+            }`}
+            title={isInTrashOrSpam ? 'Delete forever' : 'Delete (#)'}
           >
             <Trash2 className="h-[18px] w-[18px]" strokeWidth={1.75} />
           </button>
@@ -169,7 +226,7 @@ export function ThreadView(props: ThreadViewProps) {
               if (showBackButton) onBack();
             }}
             className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--ink-secondary)] hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
-            title="Mark as unread (u)"
+            title="Mark as unread (Shift+U)"
           >
             <Mail className="h-[18px] w-[18px]" strokeWidth={1.75} />
           </button>
@@ -190,7 +247,7 @@ export function ThreadView(props: ThreadViewProps) {
           </button>
 
           {/* Label dropdown */}
-          <div className="relative">
+          <div ref={labelMenuRef} className="relative">
             <button
               type="button"
               onClick={() => setLabelMenuOpen((v) => !v)}
@@ -279,7 +336,7 @@ export function ThreadView(props: ThreadViewProps) {
               <article key={msg.id} className="py-4 first:pt-0">
                 {/* Message header */}
                 <div
-                  onClick={() => toggleExpand(msg.id)}
+                  onClick={() => toggleExpand(msg, idx)}
                   className="flex cursor-pointer items-start justify-between gap-3"
                 >
                   <div className="flex min-w-0 items-center gap-3">
@@ -339,7 +396,7 @@ export function ThreadView(props: ThreadViewProps) {
                     </button>
                     <button
                       type="button"
-                      onClick={() => toggleExpand(msg.id)}
+                      onClick={() => toggleExpand(msg, idx)}
                       className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ink-muted)] hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
                       title={expanded ? 'Collapse' : 'Expand'}
                     >

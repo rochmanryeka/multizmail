@@ -1,7 +1,14 @@
 import PostalMime from 'postal-mime';
 import {
+  domainSchema,
+  emailAddressSchema,
+  hexColorSchema,
+  sanitizeAuthResults,
+  sanitizeMimeType,
+  slugSchema,
   stripHeaderCrlf,
   validateGoogleAppsScriptUrl,
+  validateGoogleDriveFolderUrl,
   validateSafeHttpsUrl,
   type AuthResults,
   type DriveMetadataBackupResponse,
@@ -35,6 +42,9 @@ import { SYSTEM_UNASSIGNED_BUSINESS_ID, type CloudEnv } from './types.js';
 const SETTING_KEY = 'google_drive_sync';
 const DRIVE_FETCH_TIMEOUT_MS = 25_000;
 const MAX_DRIVE_ATTACHMENT_BYTES = 12 * 1024 * 1024; // 12 MB cumulative cap per Apps Script POST
+const MAX_RESTORE_EML_BYTES = 20 * 1024 * 1024; // 20 MB cap on restored raw .eml
+const MAX_RESTORE_FUTURE_SKEW_MS = 5 * 60 * 1000;
+const SAFE_RESTORE_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
 const ALLOWED_REDIRECT_HOSTS = new Set(['script.google.com', 'script.googleusercontent.com']);
 
 const textEncoder = new TextEncoder();
@@ -59,6 +69,25 @@ function bytesToHex(bytes: Uint8Array): string {
   return hex;
 }
 
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => (v === undefined ? 'null' : canonicalJson(v))).join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
+}
+
+async function sha256Hex(message: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', textEncoder.encode(message));
+  return bytesToHex(new Uint8Array(digest));
+}
+
 async function signBridgeMessage(secret: string, message: string): Promise<string> {
   const key = await crypto.subtle.importKey(
     'raw',
@@ -69,6 +98,32 @@ async function signBridgeMessage(secret: string, message: string): Promise<strin
   );
   const sig = await crypto.subtle.sign('HMAC', key, textEncoder.encode(message));
   return bytesToHex(new Uint8Array(sig));
+}
+
+/**
+ * Signs the ENTIRE request payload (via canonical JSON SHA-256) with timestamp + random nonce
+ * so no field (emlFileId, folderId, snapshot, attachments, etc.) can be tampered or replayed.
+ */
+async function buildSignedBridgeRequest(
+  secretToken: string,
+  unsignedPayload: Record<string, unknown> & { action: string },
+): Promise<Record<string, unknown>> {
+  const timestamp = Math.floor(Date.now() / 1000);
+  const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+  const bodyHash = await sha256Hex(canonicalJson(unsignedPayload));
+  const signature = await signBridgeMessage(
+    secretToken,
+    `${timestamp}.${nonce}.${unsignedPayload.action}.${bodyHash}`,
+  );
+  return {
+    ...unsignedPayload,
+    auth: {
+      version: 2,
+      timestamp,
+      nonce,
+      signature,
+    },
+  };
 }
 
 function safeJson<T>(raw: string, fallback: T): T {
@@ -355,7 +410,11 @@ async function postToAppsScriptBridge(
       throw new Error(`Google Apps Script returned HTTP ${initialRes.status} without Location`);
     }
     const redirectCheck = validateSafeHttpsUrl(location);
-    if (!redirectCheck.ok || !ALLOWED_REDIRECT_HOSTS.has(redirectCheck.url.hostname.toLowerCase())) {
+    if (
+      !redirectCheck.ok ||
+      redirectCheck.url.port !== '' ||
+      !ALLOWED_REDIRECT_HOSTS.has(redirectCheck.url.hostname.toLowerCase())
+    ) {
       throw new Error('Blocked unexpected redirect target from Google Apps Script');
     }
     finalRes = await fetchImpl(redirectCheck.url.toString(), {
@@ -398,33 +457,28 @@ export async function testDriveSyncConnection(
     throw new Error('Save your Google Apps Script URL & Secret Token first');
   }
 
-  const timestamp = Math.floor(Date.now() / 1000);
-  const signature = await signBridgeMessage(
-    cfg.secretToken,
-    `${timestamp}.ping.${cfg.rootFolderName}`,
-  );
+  const signedPayload = await buildSignedBridgeRequest(cfg.secretToken, {
+    action: 'ping',
+    rootFolderName: cfg.rootFolderName,
+  });
 
-  const res = await postToAppsScriptBridge(
-    cfg.webhookUrl,
-    {
-      action: 'ping',
-      auth: { timestamp, signature },
-      rootFolderName: cfg.rootFolderName,
-    },
-    fetchImpl,
-  );
+  const res = await postToAppsScriptBridge(cfg.webhookUrl, signedPayload, fetchImpl);
 
-  const folderUrl = res.rootFolderUrl || res.folderUrl || cfg.driveFolderUrl || null;
+  const safeFolderUrl =
+    validateGoogleDriveFolderUrl(res.rootFolderUrl) ??
+    validateGoogleDriveFolderUrl(res.folderUrl) ??
+    validateGoogleDriveFolderUrl(cfg.driveFolderUrl) ??
+    null;
   await persistDriveSyncConfig(env, {
     ...cfg,
-    driveFolderUrl: folderUrl,
+    driveFolderUrl: safeFolderUrl,
     lastError: null,
   });
 
   return {
     ok: true,
     message: res.message || `Connected to Google Drive folder "${cfg.rootFolderName}"`,
-    folderUrl,
+    folderUrl: safeFolderUrl,
     accountEmail: res.accountEmail ?? null,
   };
 }
@@ -601,12 +655,6 @@ export async function syncMessageToDrive(
       });
     }
 
-    const timestamp = Math.floor(Date.now() / 1000);
-    const signature = await signBridgeMessage(
-      cfg.secretToken,
-      `${timestamp}.archive_email.${msg.id}.${msg.direction}.${msg.business_domain}`,
-    );
-
     const metadata = {
       messageId: msg.id,
       threadId: msg.thread_id,
@@ -635,26 +683,29 @@ export async function syncMessageToDrive(
       sentAt: msg.sent_at,
     };
 
-    const res = await postToAppsScriptBridge(
-      cfg.webhookUrl,
-      {
-        action: 'archive_email',
-        auth: { timestamp, signature },
-        rootFolderName: cfg.rootFolderName,
-        domain: msg.business_domain,
-        direction: msg.direction,
-        sentAt: msg.sent_at,
-        messageId: msg.id,
-        subject: msg.subject,
-        emlBase64:
-          emlBytes.byteLength <= MAX_DRIVE_ATTACHMENT_BYTES
-            ? encodeBytesToBase64(emlBytes)
-            : null,
-        metadata,
-        attachments: attachmentsPayload,
-      },
-      fetchImpl,
-    );
+    const signedArchive = await buildSignedBridgeRequest(cfg.secretToken, {
+      action: 'archive_email',
+      rootFolderName: cfg.rootFolderName,
+      domain: msg.business_domain,
+      direction: msg.direction,
+      sentAt: msg.sent_at,
+      messageId: msg.id,
+      subject: msg.subject,
+      emlBase64:
+        emlBytes.byteLength <= MAX_DRIVE_ATTACHMENT_BYTES
+          ? encodeBytesToBase64(emlBytes)
+          : null,
+      metadata,
+      attachments: attachmentsPayload,
+    });
+
+    const res = await postToAppsScriptBridge(cfg.webhookUrl, signedArchive, fetchImpl);
+
+    const safeMsgFolderUrl = validateGoogleDriveFolderUrl(res.folderUrl);
+    const safeRootFolderUrl =
+      validateGoogleDriveFolderUrl(res.rootFolderUrl) ??
+      validateGoogleDriveFolderUrl(cfg.driveFolderUrl) ??
+      null;
 
     const nowIso = new Date().toISOString();
     await env.DB.prepare(
@@ -667,12 +718,12 @@ export async function syncMessageToDrive(
          error_message = NULL,
          synced_at = excluded.synced_at`,
     )
-      .bind(msg.id, res.folderUrl ?? null, res.emlFileId ?? null, nowIso)
+      .bind(msg.id, safeMsgFolderUrl, res.emlFileId ?? null, nowIso)
       .run();
 
     await persistDriveSyncConfig(env, {
       ...cfg,
-      driveFolderUrl: res.rootFolderUrl || cfg.driveFolderUrl || null,
+      driveFolderUrl: safeRootFolderUrl,
       lastSyncAt: nowIso,
       lastError: null,
     });
@@ -879,26 +930,20 @@ export async function backupWorkspaceMetadataToDrive(
     })),
   };
 
-  const timestamp = Math.floor(Date.now() / 1000);
-  const signature = await signBridgeMessage(
-    cfg.secretToken,
-    `${timestamp}.backup_metadata.${cfg.rootFolderName}`,
-  );
+  const signedBackup = await buildSignedBridgeRequest(cfg.secretToken, {
+    action: 'backup_metadata',
+    rootFolderName: cfg.rootFolderName,
+    snapshot,
+  });
 
-  const res = await postToAppsScriptBridge(
-    cfg.webhookUrl,
-    {
-      action: 'backup_metadata',
-      auth: { timestamp, signature },
-      rootFolderName: cfg.rootFolderName,
-      snapshot,
-    },
-    fetchImpl,
-  );
+  const res = await postToAppsScriptBridge(cfg.webhookUrl, signedBackup, fetchImpl);
 
   await persistDriveSyncConfig(env, {
     ...cfg,
-    driveFolderUrl: res.rootFolderUrl || cfg.driveFolderUrl || null,
+    driveFolderUrl:
+      validateGoogleDriveFolderUrl(res.rootFolderUrl) ??
+      validateGoogleDriveFolderUrl(cfg.driveFolderUrl) ??
+      null,
     lastSyncAt: backedUpAt,
     lastError: null,
   });
@@ -909,7 +954,7 @@ export async function backupWorkspaceMetadataToDrive(
     identitiesCount: snapshot.identities.length,
     labelsCount: snapshot.labels.length,
     threadsCount: snapshot.threadStates.length,
-    fileUrl: res.fileUrl ?? null,
+    fileUrl: validateGoogleDriveFolderUrl(res.fileUrl),
     backedUpAt,
   };
 }
@@ -957,20 +1002,11 @@ export async function restoreFromGoogleDrive(
   // 1. Fetch workspace metadata snapshot (for restoring businesses/identities/labels & message/thread states)
   let snapshot: WorkspaceMetadataSnapshot | null = null;
   try {
-    const gmTs = Math.floor(Date.now() / 1000);
-    const gmSig = await signBridgeMessage(
-      cfg.secretToken,
-      `${gmTs}.get_metadata.${cfg.rootFolderName}`,
-    );
-    const gmRes = await postToAppsScriptBridge(
-      cfg.webhookUrl,
-      {
-        action: 'get_metadata',
-        auth: { timestamp: gmTs, signature: gmSig },
-        rootFolderName: cfg.rootFolderName,
-      },
-      fetchImpl,
-    );
+    const signedGm = await buildSignedBridgeRequest(cfg.secretToken, {
+      action: 'get_metadata',
+      rootFolderName: cfg.rootFolderName,
+    });
+    const gmRes = await postToAppsScriptBridge(cfg.webhookUrl, signedGm, fetchImpl);
     if (gmRes.found && gmRes.snapshot) {
       snapshot = gmRes.snapshot;
     }
@@ -987,11 +1023,20 @@ export async function restoreFromGoogleDrive(
   // Merge missing businesses, identities, and labels only on the first batch (offset === 0)
   const bizIdRemap = new Map<string, string>();
   if (snapshot && offset === 0) {
-    for (const b of snapshot.businesses ?? []) {
+    for (const b of (snapshot.businesses ?? []).slice(0, 100)) {
+      if (!b || typeof b.id !== 'string' || b.id === SYSTEM_UNASSIGNED_BUSINESS_ID) continue;
+      if (!SAFE_RESTORE_ID_RE.test(b.id)) continue;
+      const domRes = domainSchema.safeParse(b.domain);
+      const slugRes = slugSchema.safeParse(b.slug);
+      const colorRes = hexColorSchema.safeParse(b.color || '#2563EB');
+      const cleanName = typeof b.name === 'string' ? b.name.trim().slice(0, 100) : '';
+      if (!domRes.success || !slugRes.success || !cleanName) continue;
+      const safeColor = colorRes.success ? colorRes.data : '#2563EB';
+
       const existing = await env.DB.prepare(
         `SELECT id FROM businesses WHERE id = ? OR LOWER(domain) = ? OR LOWER(slug) = ? LIMIT 1`,
       )
-        .bind(b.id, b.domain.toLowerCase(), b.slug.toLowerCase())
+        .bind(b.id, domRes.data, slugRes.data)
         .first<{ id: string }>();
 
       if (existing) {
@@ -1001,29 +1046,40 @@ export async function restoreFromGoogleDrive(
           `INSERT OR IGNORE INTO businesses (id, name, slug, domain, color, is_active, is_system)
            VALUES (?, ?, ?, ?, ?, ?, 0)`,
         )
-          .bind(b.id, b.name, b.slug, b.domain.toLowerCase(), b.color || '#2563EB', b.isActive ? 1 : 0)
+          .bind(b.id, cleanName, slugRes.data, domRes.data, safeColor, b.isActive ? 1 : 0)
           .run();
         bizIdRemap.set(b.id, b.id);
         businessesRestored += 1;
       }
     }
 
-    for (const i of snapshot.identities ?? []) {
+    for (const i of (snapshot.identities ?? []).slice(0, 500)) {
+      if (!i || typeof i.id !== 'string' || !SAFE_RESTORE_ID_RE.test(i.id)) continue;
+      const emailRes = emailAddressSchema.shape.address.safeParse(i.email);
+      const cleanDisplay = typeof i.displayName === 'string' ? i.displayName.trim().slice(0, 120) : '';
+      if (!emailRes.success || !cleanDisplay) continue;
+      const safeEmail = emailRes.data.toLowerCase();
+      const replyToRes = i.replyTo ? emailAddressSchema.shape.address.safeParse(i.replyTo) : null;
+      const safeReplyTo = replyToRes?.success ? replyToRes.data.toLowerCase() : null;
+
       const existingEmail = await env.DB.prepare(
         `SELECT id FROM identities WHERE id = ? OR LOWER(email) = ? LIMIT 1`,
       )
-        .bind(i.id, i.email.toLowerCase())
+        .bind(i.id, safeEmail)
         .first<{ id: string }>();
       if (existingEmail) continue;
 
       let targetBizId = bizIdRemap.get(i.businessId) ?? null;
       if (!targetBizId && i.businessDomain) {
-        const byDom = await env.DB.prepare(
-          `SELECT id FROM businesses WHERE LOWER(domain) = ? LIMIT 1`,
-        )
-          .bind(i.businessDomain.toLowerCase())
-          .first<{ id: string }>();
-        targetBizId = byDom?.id ?? null;
+        const domRes = domainSchema.safeParse(i.businessDomain);
+        if (domRes.success) {
+          const byDom = await env.DB.prepare(
+            `SELECT id FROM businesses WHERE LOWER(domain) = ? LIMIT 1`,
+          )
+            .bind(domRes.data)
+            .first<{ id: string }>();
+          targetBizId = byDom?.id ?? null;
+        }
       }
       if (!targetBizId) continue;
 
@@ -1036,18 +1092,24 @@ export async function restoreFromGoogleDrive(
         .bind(
           i.id,
           targetBizId,
-          i.email.toLowerCase(),
-          i.displayName,
-          i.replyTo ?? null,
-          i.signatureHtml ?? '',
-          i.signatureText ?? '',
+          safeEmail,
+          cleanDisplay,
+          safeReplyTo,
+          typeof i.signatureHtml === 'string' ? i.signatureHtml.slice(0, 20000) : '',
+          typeof i.signatureText === 'string' ? i.signatureText.slice(0, 10000) : '',
           i.isDefault ? 1 : 0,
         )
         .run();
       identitiesRestored += 1;
     }
 
-    for (const l of snapshot.labels ?? []) {
+    for (const l of (snapshot.labels ?? []).slice(0, 500)) {
+      if (!l || typeof l.id !== 'string' || !SAFE_RESTORE_ID_RE.test(l.id)) continue;
+      const cleanLabelName = typeof l.name === 'string' ? l.name.trim().slice(0, 60) : '';
+      if (!cleanLabelName) continue;
+      const colorRes = hexColorSchema.safeParse(l.color || '#64748B');
+      const safeColor = colorRes.success ? colorRes.data : '#64748B';
+
       const existingLbl = await env.DB.prepare(`SELECT id FROM labels WHERE id = ? LIMIT 1`)
         .bind(l.id)
         .first<{ id: string }>();
@@ -1057,7 +1119,7 @@ export async function restoreFromGoogleDrive(
       await env.DB.prepare(
         `INSERT OR IGNORE INTO labels (id, business_id, name, color) VALUES (?, ?, ?, ?)`,
       )
-        .bind(l.id, mappedBiz, l.name, l.color || '#64748B')
+        .bind(l.id, mappedBiz, cleanLabelName, safeColor)
         .run();
       labelsRestored += 1;
     }
@@ -1089,22 +1151,13 @@ export async function restoreFromGoogleDrive(
   }
 
   // 2. List batch of archived email files in Google Drive
-  const listTs = Math.floor(Date.now() / 1000);
-  const listSig = await signBridgeMessage(
-    cfg.secretToken,
-    `${listTs}.list_archives.${cfg.rootFolderName}`,
-  );
-  const listRes = await postToAppsScriptBridge(
-    cfg.webhookUrl,
-    {
-      action: 'list_archives',
-      auth: { timestamp: listTs, signature: listSig },
-      rootFolderName: cfg.rootFolderName,
-      offset,
-      limit,
-    },
-    fetchImpl,
-  );
+  const signedList = await buildSignedBridgeRequest(cfg.secretToken, {
+    action: 'list_archives',
+    rootFolderName: cfg.rootFolderName,
+    offset,
+    limit,
+  });
+  const listRes = await postToAppsScriptBridge(cfg.webhookUrl, signedList, fetchImpl);
 
   const archiveItems = listRes.items ?? [];
   const totalFiles = listRes.total ?? offset + archiveItems.length + (listRes.remaining ?? 0);
@@ -1114,19 +1167,14 @@ export async function restoreFromGoogleDrive(
   for (const item of archiveItems) {
     messagesScanned += 1;
     try {
-      const gaTs = Math.floor(Date.now() / 1000);
-      const gaSig = await signBridgeMessage(cfg.secretToken, `${gaTs}.get_archive.${item.jsonFileId}`);
-      const arch = await postToAppsScriptBridge(
-        cfg.webhookUrl,
-        {
-          action: 'get_archive',
-          auth: { timestamp: gaTs, signature: gaSig },
-          jsonFileId: item.jsonFileId,
-          emlFileId: item.emlFileId,
-          folderId: item.folderId,
-        },
-        fetchImpl,
-      );
+      const signedGet = await buildSignedBridgeRequest(cfg.secretToken, {
+        action: 'get_archive',
+        rootFolderName: cfg.rootFolderName,
+        jsonFileId: item.jsonFileId,
+        emlFileId: item.emlFileId,
+        folderId: item.folderId,
+      });
+      const arch = await postToAppsScriptBridge(cfg.webhookUrl, signedGet, fetchImpl);
 
       const meta = arch.metadata ?? {};
       const domain = (meta.businessDomain || item.domain || '').trim().toLowerCase();
@@ -1145,10 +1193,10 @@ export async function restoreFromGoogleDrive(
         domain: 'unassigned.local',
       };
 
-      const candidateId =
-        typeof meta.messageId === 'string' && meta.messageId.trim().length > 0
-          ? meta.messageId.trim()
-          : `msg_${crypto.randomUUID()}`;
+      const rawCandidateId = typeof meta.messageId === 'string' ? meta.messageId.trim() : '';
+      const candidateId = SAFE_RESTORE_ID_RE.test(rawCandidateId)
+        ? rawCandidateId
+        : `msg_${crypto.randomUUID()}`;
       const rfcMessageId = cleanMessageId(meta.rfcMessageId);
 
       // STRICT IDEMPOTENCY CHECK: Skip if message already exists by ID or (business_id, rfc_message_id)
@@ -1215,7 +1263,8 @@ export async function restoreFromGoogleDrive(
         isInline: number;
       }> = [];
 
-      if (arch.emlBase64) {
+      const maxBase64Chars = Math.ceil((MAX_RESTORE_EML_BYTES * 4) / 3) + 16;
+      if (typeof arch.emlBase64 === 'string' && arch.emlBase64.length <= maxBase64Chars) {
         rawEmlBytes = decodeBase64ToBytes(arch.emlBase64);
         const parser = new PostalMime();
         const parsed = await parser.parse(rawEmlBytes);
@@ -1246,7 +1295,7 @@ export async function restoreFromGoogleDrive(
           const cleanCid = a.contentId ? a.contentId.replace(/^<|>$/g, '').trim() : null;
           parsedAttachments.push({
             filename: sanitizeFilename(a.filename),
-            mimeType: a.mimeType || 'application/octet-stream',
+            mimeType: sanitizeMimeType(a.mimeType),
             bytes,
             contentId: cleanCid,
             isInline: a.disposition === 'inline' || Boolean(cleanCid) ? 1 : 0,
@@ -1256,11 +1305,14 @@ export async function restoreFromGoogleDrive(
 
       // If no attachments were inside .eml (e.g. outbound archive), load from Drive attachments/ folder
       if (parsedAttachments.length === 0 && Array.isArray(arch.attachments)) {
+        const maxAttBase64 = Math.ceil((MAX_DRIVE_ATTACHMENT_BYTES * 4) / 3) + 16;
         for (const a of arch.attachments.slice(0, 30)) {
-          if (!a.contentBase64) continue;
+          if (typeof a.contentBase64 !== 'string' || !a.contentBase64 || a.contentBase64.length > maxAttBase64) {
+            continue;
+          }
           parsedAttachments.push({
             filename: sanitizeFilename(a.filename),
-            mimeType: a.mimeType || 'application/octet-stream',
+            mimeType: sanitizeMimeType(a.mimeType),
             bytes: decodeBase64ToBytes(a.contentBase64),
             contentId: null,
             isInline: 0,
@@ -1268,17 +1320,40 @@ export async function restoreFromGoogleDrive(
         }
       }
 
-      const fromAddr = (meta.from?.address || 'unknown@unknown.local').trim().toLowerCase();
-      const fromName = (meta.from?.name || '').trim();
-      const toList = Array.isArray(meta.to) ? meta.to : [];
-      const ccList = Array.isArray(meta.cc) ? meta.cc : [];
-      const bccList = Array.isArray(meta.bcc) ? meta.bcc : [];
+      const sanitizeAddrList = (rawList: unknown): EmailAddress[] => {
+        if (!Array.isArray(rawList)) return [];
+        const out: EmailAddress[] = [];
+        for (const entry of rawList.slice(0, 100)) {
+          const res = emailAddressSchema.safeParse(entry);
+          if (res.success) {
+            out.push({
+              name: res.data.name,
+              address: res.data.address.toLowerCase(),
+            });
+          }
+        }
+        return out;
+      };
+
+      const parsedFrom = emailAddressSchema.safeParse(meta.from);
+      const fromAddr = parsedFrom.success
+        ? parsedFrom.data.address.toLowerCase()
+        : 'unknown@unknown.local';
+      const fromName = parsedFrom.success ? (parsedFrom.data.name ?? '') : '';
+      const toList = sanitizeAddrList(meta.to);
+      const ccList = sanitizeAddrList(meta.cc);
+      const bccList = sanitizeAddrList(meta.bcc);
       const subject = (meta.subject || '(No Subject)').slice(0, 998);
       const snippet = (meta.snippet || bodyText || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+      const nowMs = Date.now();
+      const parsedSent = meta.sentAt ? new Date(meta.sentAt) : null;
+      // Clamp future timestamps on restored messages to prevent inbox pinning
       const sentAt =
-        meta.sentAt && !Number.isNaN(new Date(meta.sentAt).getTime())
-          ? new Date(meta.sentAt).toISOString()
-          : new Date().toISOString();
+        parsedSent &&
+        !Number.isNaN(parsedSent.getTime()) &&
+        parsedSent.getTime() <= nowMs + MAX_RESTORE_FUTURE_SKEW_MS
+          ? parsedSent.toISOString()
+          : new Date(nowMs).toISOString();
 
       // Resolve identity within business if matching
       let identityId: string | null = null;
@@ -1360,11 +1435,7 @@ export async function restoreFromGoogleDrive(
       const isRead = savedMsgState ? (savedMsgState.isRead ? 1 : 0) : direction === 'outbound' ? 1 : 0;
       const isStarred = savedMsgState?.isStarred ? 1 : 0;
 
-      const authResults: AuthResults = meta.authResults ?? {
-        spf: 'unknown',
-        dkim: 'unknown',
-        dmarc: 'unknown',
-      };
+      const authResults: AuthResults = sanitizeAuthResults(meta.authResults);
 
       let headersJsonStr = JSON.stringify(headersMap);
       if (headersJsonStr.length > 64_000) {
@@ -1457,9 +1528,12 @@ export async function restoreFromGoogleDrive(
           .bind(savedThrState.folder, savedThrState.isStarred ? 1 : 0, threadId)
           .run();
 
-        for (const lblId of savedThrState.labelIds) {
-          const lblExists = await env.DB.prepare(`SELECT id FROM labels WHERE id = ? LIMIT 1`)
-            .bind(lblId)
+        for (const lblId of savedThrState.labelIds.slice(0, 50)) {
+          if (typeof lblId !== 'string' || !SAFE_RESTORE_ID_RE.test(lblId)) continue;
+          const lblExists = await env.DB.prepare(
+            `SELECT id FROM labels WHERE id = ? AND (business_id IS NULL OR business_id = ?) LIMIT 1`,
+          )
+            .bind(lblId, business.id)
             .first();
           if (lblExists) {
             await env.DB.prepare(

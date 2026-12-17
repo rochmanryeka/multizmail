@@ -109,7 +109,7 @@ export function createMessageRoutes(options: { db: DbClient; dataDir: string }):
         'content-disposition': disposition,
         'content-security-policy': "default-src 'none'; sandbox",
         'x-content-type-options': 'nosniff',
-        'cache-control': 'private, max-age=3600',
+        'cache-control': 'no-store',
       },
     });
   });

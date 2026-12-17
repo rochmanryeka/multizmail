@@ -448,9 +448,11 @@ export class OutboundSendQueue {
         }
       }
 
-      // Delete draft if sent from a draft
+      // Delete draft if sent from a draft belonging to this business
       if (req.draftId) {
-        this.db.prepare(`DELETE FROM drafts WHERE id = ?`).run(req.draftId);
+        this.db
+          .prepare(`DELETE FROM drafts WHERE id = ? AND business_id = ?`)
+          .run(req.draftId, req.businessId);
       }
 
       // Harvest outbound recipients into contacts

@@ -42,9 +42,11 @@ function safeJsonParse<T>(raw: string, fallback: T): T {
 function escapeFtsTerm(term: string): string {
   // Wrap individual tokens safely for FTS5 MATCH so punctuation doesn't cause syntax errors
   const tokens = term
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
     .split(/\s+/)
     .map((t) => t.replace(/"/g, '').trim())
-    .filter(Boolean);
+    .filter(Boolean)
+    .slice(0, 15);
   return tokens.map((t) => `"${t}"`).join(' ');
 }
 
@@ -407,7 +409,12 @@ export function createThreadRoutes(db: DbClient, dataDir?: string): Hono {
   });
 
   app.patch('/threads/bulk', async (c) => {
-    const raw = await c.req.json();
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      return c.json({ error: 'INVALID_JSON' }, 400);
+    }
     const parsed = bulkThreadRequestSchema.safeParse(raw);
     if (!parsed.success) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
@@ -478,10 +485,26 @@ export function createThreadRoutes(db: DbClient, dataDir?: string): Hono {
         }
         case 'add_label':
           if (labelId) {
-            const stmt = db.prepare(
-              `INSERT OR IGNORE INTO thread_labels (thread_id, label_id) VALUES (?, ?)`,
-            );
-            for (const tid of threadIds) stmt.run(tid, labelId);
+            const lblRow = db
+              .prepare(`SELECT id, business_id FROM labels WHERE id = ? LIMIT 1`)
+              .get(labelId) as { id: string; business_id: string | null } | undefined;
+            if (!lblRow) {
+              throw new Error('LABEL_NOT_FOUND');
+            }
+            if (lblRow.business_id === null) {
+              const stmt = db.prepare(
+                `INSERT OR IGNORE INTO thread_labels (thread_id, label_id)
+                 SELECT id, ? FROM threads WHERE id = ?`,
+              );
+              for (const tid of threadIds) stmt.run(labelId, tid);
+            } else {
+              // Enforce business isolation: business-scoped labels can only be applied to threads of that business
+              const stmt = db.prepare(
+                `INSERT OR IGNORE INTO thread_labels (thread_id, label_id)
+                 SELECT id, ? FROM threads WHERE id = ? AND business_id = ?`,
+              );
+              for (const tid of threadIds) stmt.run(labelId, tid, lblRow.business_id);
+            }
           }
           break;
         case 'remove_label':
@@ -494,7 +517,14 @@ export function createThreadRoutes(db: DbClient, dataDir?: string): Hono {
       }
     });
 
-    tx();
+    try {
+      tx();
+    } catch (err) {
+      if (err instanceof Error && err.message === 'LABEL_NOT_FOUND') {
+        return c.json({ error: 'NOT_FOUND', message: 'Label not found' }, 404);
+      }
+      throw err;
+    }
     return c.json({ ok: true, action, affectedCount: threadIds.length });
   });
 

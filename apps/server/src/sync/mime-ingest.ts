@@ -2,7 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import PostalMime from 'postal-mime';
-import type { AuthResults, AuthVerdict, EmailAddress } from '@multibiz/shared';
+import {
+  extractTrustedAuthenticationResults,
+  parseTrustedAuthenticationResults,
+  sanitizeMimeType,
+  type AuthResults,
+  type EmailAddress,
+} from '@multibiz/shared';
 import { SYSTEM_UNASSIGNED_BUSINESS_ID, type DbClient } from '../db/client.js';
 import {
   cleanMessageId,
@@ -26,69 +32,10 @@ export interface IngestResult {
   businessId: string;
 }
 
-const VALID_VERDICTS = new Set<AuthVerdict>([
-  'pass',
-  'fail',
-  'softfail',
-  'neutral',
-  'none',
-  'unknown',
-]);
-
-function isTrustedAuthServId(authServId: string): boolean {
-  const id = authServId.trim().toLowerCase().replace(/\.$/, '');
-  return (
-    id === 'mx.cloudflare.net' ||
-    id === 'cloudflare.net' ||
-    id.endsWith('.mx.cloudflare.net') ||
-    id.endsWith('.cloudflare.net') ||
-    id === 'cloudflare'
-  );
-}
-
 export function parseAuthenticationResults(
   rawHeader: string | string[] | undefined,
 ): AuthResults {
-  const candidates = Array.isArray(rawHeader)
-    ? rawHeader
-    : rawHeader
-      ? [rawHeader]
-      : [];
-
-  const trustedHeader = candidates.find((hdr) => {
-    const semiIdx = hdr.indexOf(';');
-    if (semiIdx <= 0) return false;
-    const authServId = hdr.slice(0, semiIdx).replace(/\([^)]*\)/g, '').trim();
-    return isTrustedAuthServId(authServId);
-  });
-
-  const result: AuthResults = {
-    spf: 'unknown',
-    dkim: 'unknown',
-    dmarc: 'unknown',
-    rawHeader: trustedHeader,
-  };
-  if (!trustedHeader) {
-    return result;
-  }
-
-  const withoutComments = trustedHeader
-    .slice(trustedHeader.indexOf(';') + 1)
-    .replace(/\([^)]*\)/g, ' ');
-
-  const extract = (key: 'spf' | 'dkim' | 'dmarc'): AuthVerdict => {
-    const match = new RegExp(`(?:^|[;\\s])${key}\\s*=\\s*([a-zA-Z]+)`, 'i').exec(withoutComments);
-    const value = match?.[1]?.toLowerCase() as AuthVerdict | undefined;
-    if (value && VALID_VERDICTS.has(value)) {
-      return value;
-    }
-    return 'unknown';
-  };
-
-  result.spf = extract('spf');
-  result.dkim = extract('dkim');
-  result.dmarc = extract('dmarc');
-  return result;
+  return parseTrustedAuthenticationResults(rawHeader);
 }
 
 /**
@@ -164,6 +111,9 @@ function parseReferencesHeader(headerVal: string | undefined): string[] {
 }
 
 const MAX_INBOUND_ATTACHMENTS = 30;
+const MAX_BODY_TEXT_CHARS = 500_000;
+const MAX_BODY_HTML_CHARS = 1_000_000;
+const MAX_HEADERS_JSON_CHARS = 64_000;
 const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 
 function extractEmailAddressOnly(raw: string): string {
@@ -352,12 +302,14 @@ export async function ingestRawEmail(options: IngestRawEmailOptions): Promise<In
       ? parsedDate.toISOString()
       : new Date(nowMs).toISOString();
 
+  const writtenFiles: string[] = [];
   const year = validSentAt.slice(0, 4);
   const month = validSentAt.slice(5, 7);
   const safeEdgeId = sanitizeFilename(edgeId);
   const relEmlPath = path.join('maildir', businessRow.slug, year, month, `${safeEdgeId}.eml`);
   const absEmlPath = path.join(dataDir, relEmlPath);
   writeFileAtomic(absEmlPath, rawEml);
+  writtenFiles.push(absEmlPath);
 
   // 5. Write extracted attachments to disk
   const messageId = `msg_${crypto.randomUUID()}`;
@@ -384,12 +336,13 @@ export async function ingestRawEmail(options: IngestRawEmailOptions): Promise<In
     const relAttPath = path.join('attachments', messageId, `${attId}_${safeName}`);
     const absAttPath = path.join(dataDir, relAttPath);
     writeFileAtomic(absAttPath, contentBuf);
+    writtenFiles.push(absAttPath);
 
     const cleanCid = att.contentId ? att.contentId.replace(/^<|>$/g, '').trim() : null;
     attachmentsToInsert.push({
       id: attId,
       filename: safeName,
-      mimeType: att.mimeType || 'application/octet-stream',
+      mimeType: sanitizeMimeType(att.mimeType),
       sizeBytes: contentBuf.byteLength,
       contentId: cleanCid,
       isInline: att.disposition === 'inline' || Boolean(cleanCid) ? 1 : 0,
@@ -398,13 +351,18 @@ export async function ingestRawEmail(options: IngestRawEmailOptions): Promise<In
   }
 
   // 6. Commit message, attachments, thread stats, and contacts in one SQLite transaction
-  const subject = parsed.subject?.trim() || '(No Subject)';
-  const bodyText = parsed.text ?? '';
-  const bodyHtml = parsed.html ?? '';
+  const subject = (parsed.subject?.trim() || '(No Subject)').slice(0, 998);
+  const bodyText = (parsed.text ?? '').slice(0, MAX_BODY_TEXT_CHARS);
+  const bodyHtml = (parsed.html ?? '').slice(0, MAX_BODY_HTML_CHARS);
   const snippet = makeSnippet(bodyText, bodyHtml);
   const inReplyTo = cleanMessageId(parsed.inReplyTo ?? getHeader('in-reply-to'));
-  const references = parseReferencesHeader(parsed.references ?? getHeader('references'));
-  const authResults = parseAuthenticationResults(headersMap['authentication-results']);
+  const references = parseReferencesHeader(parsed.references ?? getHeader('references')).slice(-25);
+  const authResults = extractTrustedAuthenticationResults(parsed.headers);
+
+  let headersJsonStr = JSON.stringify(headersMap);
+  if (headersJsonStr.length > MAX_HEADERS_JSON_CHARS) {
+    headersJsonStr = JSON.stringify({ _truncated: true, from: fromAddress, subject });
+  }
 
   const participantAddresses = [fromAddress];
 
@@ -458,7 +416,7 @@ export async function ingestRawEmail(options: IngestRawEmailOptions): Promise<In
       bodyHtml,
       attachmentsToInsert.length > 0 ? 1 : 0,
       JSON.stringify(authResults),
-      JSON.stringify(headersMap),
+      headersJsonStr,
       relEmlPath,
       validSentAt,
     );
@@ -497,7 +455,19 @@ export async function ingestRawEmail(options: IngestRawEmailOptions): Promise<In
     return threadId;
   });
 
-  const threadId = tx();
+  let threadId: string;
+  try {
+    threadId = tx();
+  } catch (err) {
+    for (const filePath of writtenFiles) {
+      try {
+        fs.rmSync(filePath, { force: true });
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+    throw err;
+  }
 
   return {
     status: 'imported',

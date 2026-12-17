@@ -42,6 +42,8 @@ const app = createApp({
   masterKeyHex: config.APP_MASTER_KEY,
   webhookSecret: config.EDGE_WEBHOOK_SECRET,
   localAuthToken: config.LOCAL_AUTH_TOKEN || undefined,
+  allowedHosts: [config.HOST],
+  nodeEnv: config.NODE_ENV,
   maxOutboundAttachmentMb: config.MAX_OUTBOUND_ATTACHMENT_MB,
   syncManager,
   sseHub,

@@ -8,6 +8,7 @@ import {
   escapeHtmlText,
   escapeLikePattern,
   parseSearchQuery,
+  sanitizeMimeType,
   sendEmailRequestSchema,
   testProviderSchema,
   updateBusinessSchema,
@@ -103,17 +104,18 @@ function slugify(name: string): string {
 
 function escapeFtsTerm(term: string): string {
   const tokens = term
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
     .split(/\s+/)
     .map((t) => t.replace(/"/g, '').trim())
-    .filter(Boolean);
+    .filter(Boolean)
+    .slice(0, 15);
   return tokens.map((t) => `"${t}"`).join(' ');
 }
 
 const LOGIN_MAX_FAILURES = 5;
-const LOGIN_GLOBAL_MAX_FAILURES = 25;
 const LOGIN_WINDOW_SEC = 15 * 60; // 15 minutes
 const LOGIN_LOCKOUT_SEC = 15 * 60; // 15 minutes
-const LOGIN_GLOBAL_KEY = 'global:login';
+const MAX_LOGIN_BODY_BYTES = 2048; // 2 KB cap on unauthenticated login requests
 const SAFE_INLINE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const D1_IN_CHUNK_SIZE = 50;
@@ -136,6 +138,49 @@ async function readJsonBody(
   }
 }
 
+async function readBoundedJsonBody(
+  req: Request,
+  maxBytes: number,
+): Promise<{ ok: true; data: unknown } | { ok: false; reason: 'too_large' | 'invalid_json' }> {
+  const contentLength = Number(req.headers.get('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    return { ok: false, reason: 'too_large' };
+  }
+  const body = req.body;
+  if (!body) {
+    return { ok: false, reason: 'invalid_json' };
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, reason: 'too_large' };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return { ok: true, data: JSON.parse(new TextDecoder().decode(combined)) };
+  } catch {
+    return { ok: false, reason: 'invalid_json' };
+  }
+}
+
 async function getSessionSigningKey(env: CloudEnv): Promise<string> {
   return deriveSessionSigningKey(env.SESSION_SECRET, env.APP_MASTER_KEY, env.ADMIN_PASSWORD);
 }
@@ -154,11 +199,8 @@ async function isSessionRevoked(db: D1Database, sessionId: string): Promise<bool
       .first<{ session_id: string }>();
     return Boolean(row);
   } catch (err) {
-    const msg = err instanceof Error ? err.message.toLowerCase() : '';
-    // Graceful fallback ONLY if migration 0002 has not been applied yet; fail-closed otherwise
-    if (msg.includes('no such table')) {
-      return false;
-    }
+    // Always fail-closed (never silently skip session revocation if security migration is missing)
+    console.error('[cloud-worker auth] revoked_sessions check failed:', err instanceof Error ? err.message : err);
     return true;
   }
 }
@@ -166,12 +208,14 @@ async function isSessionRevoked(db: D1Database, sessionId: string): Promise<bool
 async function verifyActiveSession(
   env: CloudEnv,
   cookieHeader: string | undefined,
+  isHttps: boolean,
 ): Promise<{ authenticated: boolean; sessionId?: string; expiresAt?: number }> {
   const signingKey = await getSessionSigningKey(env);
   if (!signingKey) return { authenticated: false };
-  const token =
-    getCookieValue(cookieHeader, HOST_SESSION_COOKIE_NAME) ??
-    getCookieValue(cookieHeader, SESSION_COOKIE_NAME);
+  // Over HTTPS, strictly require __Host- prefix (never fall back to unprefixed cookie)
+  const token = isHttps
+    ? getCookieValue(cookieHeader, HOST_SESSION_COOKIE_NAME)
+    : getCookieValue(cookieHeader, SESSION_COOKIE_NAME);
   const verified = await verifySessionToken(token, signingKey);
   if (!verified.valid || !verified.sessionId) {
     return { authenticated: false };
@@ -376,7 +420,7 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
         );
       }
 
-      // Reject CORS-safelisted simple content types (e.g. text/plain, form-urlencoded) on JSON routes
+      // Reject CORS-safelisted simple content types (e.g. text/plain, form-urlencoded) on all non-multipart routes
       const isMultipartRoute = c.req.path.endsWith('/attachments');
       const isBodylessAction =
         method === 'DELETE' ||
@@ -387,12 +431,18 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
         c.req.path === '/api/drive-sync/backup-metadata' ||
         c.req.path === '/api/drive-sync/restore' ||
         c.req.path.endsWith('/provider/test');
-      const ct = (c.req.header('content-type') ?? '').toLowerCase();
-      if (!isMultipartRoute && !isBodylessAction && !ct.includes('application/json')) {
-        return c.json(
-          { error: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must be application/json' },
-          415,
-        );
+      const ct = (c.req.header('content-type') ?? '').trim().toLowerCase();
+      if (!isMultipartRoute) {
+        const isForbiddenSimpleType =
+          ct.startsWith('text/plain') ||
+          ct.startsWith('application/x-www-form-urlencoded') ||
+          ct.startsWith('multipart/form-data');
+        if (isForbiddenSimpleType || (!isBodylessAction && !ct.includes('application/json'))) {
+          return c.json(
+            { error: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must be application/json' },
+            415,
+          );
+        }
       }
     }
 
@@ -419,7 +469,8 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
   // --- Cloud Authentication (HttpOnly HMAC-Signed Cookie + D1 Rate Limit + Server-Side Revocation) ---
 
   app.get('/api/auth/me', async (c) => {
-    const session = await verifyActiveSession(c.env, c.req.header('cookie'));
+    const isHttps = new URL(c.req.url).protocol === 'https:';
+    const session = await verifyActiveSession(c.env, c.req.header('cookie'), isHttps);
     const dto: AuthStatusDTO = {
       authRequired: true,
       authenticated: session.authenticated,
@@ -445,33 +496,23 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
     const ipHash = await hashClientIp(getClientIp(c.req.raw), signingKey);
 
     type LimitRow = { failed_count: number; first_failed_at: number; locked_until: number };
-    // Check both per-IP and global lockout windows (defends against distributed brute force)
+    // Per-IP rate limit (no global lockout so remote attackers cannot DoS-lock the owner)
     let currentLimit: LimitRow | null = null;
-    let globalLimit: LimitRow | null = null;
     try {
-      [currentLimit, globalLimit] = await Promise.all([
-        c.env.DB.prepare(
-          `SELECT failed_count, first_failed_at, locked_until FROM login_rate_limits WHERE ip_hash = ?`,
-        )
-          .bind(ipHash)
-          .first<LimitRow>(),
-        c.env.DB.prepare(
-          `SELECT failed_count, first_failed_at, locked_until FROM login_rate_limits WHERE ip_hash = ?`,
-        )
-          .bind(LOGIN_GLOBAL_KEY)
-          .first<LimitRow>(),
-      ]);
+      currentLimit = await c.env.DB.prepare(
+        `SELECT failed_count, first_failed_at, locked_until FROM login_rate_limits WHERE ip_hash = ?`,
+      )
+        .bind(ipHash)
+        .first<LimitRow>();
     } catch (err) {
-      const msg = err instanceof Error ? err.message.toLowerCase() : '';
-      if (!msg.includes('no such table')) {
-        return c.json({ error: 'SERVICE_UNAVAILABLE', message: 'Auth service temporarily unavailable' }, 503);
-      }
+      console.error('[cloud-worker auth] login_rate_limits query failed:', err instanceof Error ? err.message : err);
+      return c.json(
+        { error: 'SERVICE_UNAVAILABLE', message: 'Auth service temporarily unavailable' },
+        503,
+      );
     }
 
-    const activeLockUntil = Math.max(
-      currentLimit?.locked_until ?? 0,
-      globalLimit?.locked_until ?? 0,
-    );
+    const activeLockUntil = currentLimit?.locked_until ?? 0;
     if (activeLockUntil > nowSec) {
       const retryAfter = Math.max(1, activeLockUntil - nowSec);
       c.header('Retry-After', String(retryAfter));
@@ -484,8 +525,14 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       );
     }
 
-    const parsedBody = await readJsonBody(c.req.raw);
-    if (!parsedBody.ok || typeof parsedBody.data !== 'object' || parsedBody.data === null) {
+    const parsedBody = await readBoundedJsonBody(c.req.raw, MAX_LOGIN_BODY_BYTES);
+    if (!parsedBody.ok) {
+      if (parsedBody.reason === 'too_large') {
+        return c.json({ error: 'PAYLOAD_TOO_LARGE', message: 'Login payload too large' }, 413);
+      }
+      return c.json({ error: 'INVALID_JSON' }, 400);
+    }
+    if (typeof parsedBody.data !== 'object' || parsedBody.data === null) {
       return c.json({ error: 'INVALID_JSON' }, 400);
     }
     const rawPassword = (parsedBody.data as { password?: unknown }).password;
@@ -496,37 +543,64 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
     const ok = await verifyAdminPassword(rawPassword, c.env.ADMIN_PASSWORD);
     if (!ok) {
       try {
-        const recordFailure = (row: LimitRow | null, maxAttempts: number) => {
-          const withinWindow = row !== null && nowSec - row.first_failed_at <= LOGIN_WINDOW_SEC;
-          const nextCount = withinWindow && row ? row.failed_count + 1 : 1;
-          const firstFailed = withinWindow && row ? row.first_failed_at : nowSec;
-          const lockedUntil = nextCount >= maxAttempts ? nowSec + LOGIN_LOCKOUT_SEC : 0;
-          return { nextCount, firstFailed, lockedUntil };
-        };
+        // Atomic SQL upsert prevents TOCTOU burst race conditions bypassing the 5-attempt cap
+        await c.env.DB.prepare(
+          `INSERT INTO login_rate_limits (ip_hash, failed_count, first_failed_at, locked_until)
+           VALUES (?, 1, ?, 0)
+           ON CONFLICT(ip_hash) DO UPDATE SET
+             failed_count = CASE
+               WHEN (? - login_rate_limits.first_failed_at) <= ?
+                 THEN login_rate_limits.failed_count + 1
+               ELSE 1
+             END,
+             first_failed_at = CASE
+               WHEN (? - login_rate_limits.first_failed_at) <= ?
+                 THEN login_rate_limits.first_failed_at
+               ELSE ?
+             END,
+             locked_until = CASE
+               WHEN (
+                 CASE
+                   WHEN (? - login_rate_limits.first_failed_at) <= ?
+                     THEN login_rate_limits.failed_count + 1
+                   ELSE 1
+                 END
+               ) >= ? THEN ?
+               ELSE 0
+             END`,
+        )
+          .bind(
+            ipHash,
+            nowSec,
+            nowSec,
+            LOGIN_WINDOW_SEC,
+            nowSec,
+            LOGIN_WINDOW_SEC,
+            nowSec,
+            nowSec,
+            LOGIN_WINDOW_SEC,
+            LOGIN_MAX_FAILURES,
+            nowSec + LOGIN_LOCKOUT_SEC,
+          )
+          .run();
 
-        const ipNext = recordFailure(currentLimit, LOGIN_MAX_FAILURES);
-        const globalNext = recordFailure(globalLimit, LOGIN_GLOBAL_MAX_FAILURES);
+        const updatedLimit = await c.env.DB.prepare(
+          `SELECT locked_until FROM login_rate_limits WHERE ip_hash = ?`,
+        )
+          .bind(ipHash)
+          .first<{ locked_until: number }>();
 
-        await c.env.DB.batch([
-          c.env.DB.prepare(
-            `INSERT INTO login_rate_limits (ip_hash, failed_count, first_failed_at, locked_until)
-             VALUES (?, ?, ?, ?)
-             ON CONFLICT(ip_hash) DO UPDATE SET
-               failed_count = excluded.failed_count,
-               first_failed_at = excluded.first_failed_at,
-               locked_until = excluded.locked_until`,
-          ).bind(ipHash, ipNext.nextCount, ipNext.firstFailed, ipNext.lockedUntil),
-          c.env.DB.prepare(
-            `INSERT INTO login_rate_limits (ip_hash, failed_count, first_failed_at, locked_until)
-             VALUES (?, ?, ?, ?)
-             ON CONFLICT(ip_hash) DO UPDATE SET
-               failed_count = excluded.failed_count,
-               first_failed_at = excluded.first_failed_at,
-               locked_until = excluded.locked_until`,
-          ).bind(LOGIN_GLOBAL_KEY, globalNext.nextCount, globalNext.firstFailed, globalNext.lockedUntil),
-        ]);
+        // Opportunistically prune expired rate-limit rows to prevent D1 table bloat under spray attacks
+        await c.env.DB.prepare(
+          `DELETE FROM login_rate_limits
+           WHERE (locked_until > 0 AND locked_until < ?)
+              OR (locked_until = 0 AND first_failed_at < ?)`,
+        )
+          .bind(nowSec, nowSec - LOGIN_WINDOW_SEC)
+          .run()
+          .catch(() => {});
 
-        if (ipNext.lockedUntil > nowSec || globalNext.lockedUntil > nowSec) {
+        if ((updatedLimit?.locked_until ?? 0) > nowSec) {
           c.header('Retry-After', String(LOGIN_LOCKOUT_SEC));
           return c.json(
             {
@@ -536,20 +610,29 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
             429,
           );
         }
-      } catch {
-        // Ignore only if migration 0002 has not been applied yet
+      } catch (err) {
+        console.error('[cloud-worker auth] login_rate_limits update failed:', err instanceof Error ? err.message : err);
+        return c.json(
+          { error: 'SERVICE_UNAVAILABLE', message: 'Auth service temporarily unavailable' },
+          503,
+        );
       }
       return c.json({ error: 'INVALID_CREDENTIALS', message: 'Incorrect password' }, 401);
     }
 
-    // Clear failed login record & purge expired revocations opportunistically
+    // Clear failed login record & purge expired rate-limit/revocation rows opportunistically
     try {
       await c.env.DB.batch([
         c.env.DB.prepare(`DELETE FROM login_rate_limits WHERE ip_hash = ?`).bind(ipHash),
+        c.env.DB.prepare(
+          `DELETE FROM login_rate_limits
+           WHERE (locked_until > 0 AND locked_until < ?)
+              OR (locked_until = 0 AND first_failed_at < ?)`,
+        ).bind(nowSec, nowSec - LOGIN_WINDOW_SEC),
         c.env.DB.prepare(`DELETE FROM revoked_sessions WHERE expires_at < ?`).bind(nowSec),
       ]);
     } catch {
-      // Ignore if migration 0002 is pending
+      // Non-fatal cleanup error after successful password verification
     }
 
     const created = await createSessionToken(signingKey, nowSec);
@@ -569,8 +652,9 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
   });
 
   app.post('/api/auth/logout', async (c) => {
+    const isHttps = new URL(c.req.url).protocol === 'https:';
     // Immediately revoke current session server-side so stolen cookies cannot be replayed
-    const session = await verifyActiveSession(c.env, c.req.header('cookie'));
+    const session = await verifyActiveSession(c.env, c.req.header('cookie'), isHttps);
     if (session.authenticated && session.sessionId && session.expiresAt) {
       try {
         await c.env.DB.prepare(
@@ -578,12 +662,12 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
         )
           .bind(session.sessionId, session.expiresAt)
           .run();
-      } catch {
-        // Ignore if migration 0002 is pending
+      } catch (err) {
+        console.error('[cloud-worker auth] logout revoke failed:', err instanceof Error ? err.message : err);
+        return c.json({ error: 'SERVICE_UNAVAILABLE', message: 'Failed to revoke session' }, 503);
       }
     }
 
-    const isHttps = new URL(c.req.url).protocol === 'https:';
     const cookieName = isHttps ? HOST_SESSION_COOKIE_NAME : SESSION_COOKIE_NAME;
     const parts = [
       `${cookieName}=`,
@@ -610,7 +694,8 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
         503,
       );
     }
-    const session = await verifyActiveSession(c.env, c.req.header('cookie'));
+    const isHttps = new URL(c.req.url).protocol === 'https:';
+    const session = await verifyActiveSession(c.env, c.req.header('cookie'), isHttps);
     if (!session.authenticated) {
       return c.json({ error: 'UNAUTHORIZED', message: 'Please sign in' }, 401);
     }
@@ -1524,14 +1609,35 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       }
       case 'add_label':
         if (labelId) {
+          const lblRow = await c.env.DB.prepare(
+            `SELECT id, business_id FROM labels WHERE id = ? LIMIT 1`,
+          )
+            .bind(labelId)
+            .first<{ id: string; business_id: string | null }>();
+          if (!lblRow) {
+            return c.json({ error: 'NOT_FOUND', message: 'Label not found' }, 404);
+          }
           for (const chunk of chunks) {
-            await c.env.DB.batch(
-              chunk.map((tid) =>
-                c.env.DB.prepare(
-                  `INSERT OR IGNORE INTO thread_labels (thread_id, label_id) VALUES (?, ?)`,
-                ).bind(tid, labelId),
-              ),
-            );
+            if (lblRow.business_id === null) {
+              await c.env.DB.batch(
+                chunk.map((tid) =>
+                  c.env.DB.prepare(
+                    `INSERT OR IGNORE INTO thread_labels (thread_id, label_id)
+                     SELECT id, ? FROM threads WHERE id = ?`,
+                  ).bind(labelId, tid),
+                ),
+              );
+            } else {
+              // Enforce business isolation: business-scoped labels can only be applied to threads of that business
+              await c.env.DB.batch(
+                chunk.map((tid) =>
+                  c.env.DB.prepare(
+                    `INSERT OR IGNORE INTO thread_labels (thread_id, label_id)
+                     SELECT id, ? FROM threads WHERE id = ? AND business_id = ?`,
+                  ).bind(labelId, tid, lblRow.business_id),
+                ),
+              );
+            }
           }
         }
         break;
@@ -1621,7 +1727,7 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
         'content-disposition': disposition,
         'content-security-policy': "default-src 'none'; sandbox",
         'x-content-type-options': 'nosniff',
-        'cache-control': 'private, max-age=3600',
+        'cache-control': 'no-store',
       },
     });
   });
@@ -1716,6 +1822,45 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
     const d = parsed.data;
+    // Enforce strict multi-business isolation: identity & thread must belong to businessId
+    const validIdentity = await c.env.DB.prepare(
+      `SELECT id FROM identities WHERE id = ? AND business_id = ?`,
+    )
+      .bind(d.identityId, d.businessId)
+      .first();
+    if (!validIdentity) {
+      return c.json(
+        { error: 'BAD_REQUEST', message: 'Selected identity does not belong to the specified business' },
+        400,
+      );
+    }
+    if (d.threadId) {
+      const validThread = await c.env.DB.prepare(
+        `SELECT id FROM threads WHERE id = ? AND business_id = ?`,
+      )
+        .bind(d.threadId, d.businessId)
+        .first();
+      if (!validThread) {
+        return c.json(
+          { error: 'BAD_REQUEST', message: 'Selected thread does not belong to the specified business' },
+          400,
+        );
+      }
+    }
+    if (d.replyToMessageId) {
+      const validParent = await c.env.DB.prepare(
+        `SELECT id FROM messages WHERE id = ? AND business_id = ?`,
+      )
+        .bind(d.replyToMessageId, d.businessId)
+        .first();
+      if (!validParent) {
+        return c.json(
+          { error: 'BAD_REQUEST', message: 'Selected reply-to message does not belong to the specified business' },
+          400,
+        );
+      }
+    }
+
     const id = `drf_${crypto.randomUUID()}`;
     const now = new Date().toISOString();
 
@@ -1763,9 +1908,9 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
 
   app.patch('/api/drafts/:id', async (c) => {
     const id = c.req.param('id');
-    const existing = await c.env.DB.prepare(`SELECT id FROM drafts WHERE id = ?`)
+    const existing = await c.env.DB.prepare(`SELECT id, business_id FROM drafts WHERE id = ?`)
       .bind(id)
-      .first();
+      .first<{ id: string; business_id: string }>();
     if (!existing) return c.json({ error: 'NOT_FOUND' }, 404);
 
     const raw = await readJsonBody(c.req.raw);
@@ -1775,6 +1920,60 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
     }
     const d = parsed.data;
+    const validIdentity = await c.env.DB.prepare(
+      `SELECT id FROM identities WHERE id = ? AND business_id = ?`,
+    )
+      .bind(d.identityId, d.businessId)
+      .first();
+    if (!validIdentity) {
+      return c.json(
+        { error: 'BAD_REQUEST', message: 'Selected identity does not belong to the specified business' },
+        400,
+      );
+    }
+    if (d.threadId) {
+      const validThread = await c.env.DB.prepare(
+        `SELECT id FROM threads WHERE id = ? AND business_id = ?`,
+      )
+        .bind(d.threadId, d.businessId)
+        .first();
+      if (!validThread) {
+        return c.json(
+          { error: 'BAD_REQUEST', message: 'Selected thread does not belong to the specified business' },
+          400,
+        );
+      }
+    }
+    if (d.replyToMessageId) {
+      const validParent = await c.env.DB.prepare(
+        `SELECT id FROM messages WHERE id = ? AND business_id = ?`,
+      )
+        .bind(d.replyToMessageId, d.businessId)
+        .first();
+      if (!validParent) {
+        return c.json(
+          { error: 'BAD_REQUEST', message: 'Selected reply-to message does not belong to the specified business' },
+          400,
+        );
+      }
+    }
+    if (d.businessId !== existing.business_id) {
+      const attCount = await c.env.DB.prepare(
+        `SELECT COUNT(*) AS cnt FROM attachments WHERE draft_id = ?`,
+      )
+        .bind(id)
+        .first<{ cnt: number }>();
+      if ((attCount?.cnt ?? 0) > 0) {
+        return c.json(
+          {
+            error: 'FORBIDDEN_BUSINESS_CHANGE',
+            message: 'Cannot change draft business while attachments are attached',
+          },
+          403,
+        );
+      }
+    }
+
     const now = new Date().toISOString();
 
     await c.env.DB.prepare(
@@ -1811,14 +2010,20 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       .first();
     if (!existing) return c.json({ error: 'NOT_FOUND' }, 404);
 
+    const maxMb = Number(c.env.MAX_OUTBOUND_ATTACHMENT_MB ?? '10');
+    const maxBytes = maxMb * 1024 * 1024;
+    // Reject obviously oversized multipart bodies before buffering into Worker memory
+    const contentLength = Number(c.req.header('content-length'));
+    if (Number.isFinite(contentLength) && contentLength > maxBytes + 256 * 1024) {
+      return c.json({ error: 'PAYLOAD_TOO_LARGE', message: `Max attachment size is ${maxMb} MB` }, 413);
+    }
+
     const formData = await c.req.formData();
     const fileEntry = formData.get('file');
     if (!(fileEntry instanceof File)) {
       return c.json({ error: 'MISSING_FILE' }, 400);
     }
 
-    const maxMb = Number(c.env.MAX_OUTBOUND_ATTACHMENT_MB ?? '10');
-    const maxBytes = maxMb * 1024 * 1024;
     const current = await c.env.DB.prepare(
       `SELECT COALESCE(SUM(size_bytes), 0) AS total FROM attachments WHERE draft_id = ?`,
     )
@@ -1831,6 +2036,7 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
 
     const attId = `att_${crypto.randomUUID()}`;
     const safeName = sanitizeFilename(fileEntry.name);
+    const safeMime = sanitizeMimeType(fileEntry.type);
     const bytes = new Uint8Array(await fileEntry.arrayBuffer());
     const blobKey = `att/${draftId}/${attId}_${safeName}`;
 
@@ -1839,7 +2045,7 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
         c.env,
         blobKey,
         bytes,
-        fileEntry.type || 'application/octet-stream',
+        safeMime,
       );
 
       await c.env.DB.prepare(
@@ -1852,7 +2058,7 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
           attId,
           draftId,
           safeName,
-          fileEntry.type || 'application/octet-stream',
+          safeMime,
           bytes.byteLength,
           blobKey,
           storageMode,
@@ -1862,7 +2068,7 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       const dto: AttachmentDTO = {
         id: attId,
         filename: safeName,
-        mimeType: fileEntry.type || 'application/octet-stream',
+        mimeType: safeMime,
         sizeBytes: bytes.byteLength,
         contentId: null,
         isInline: false,
@@ -2114,7 +2320,9 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       }
 
       if (req.draftId) {
-        await c.env.DB.prepare(`DELETE FROM drafts WHERE id = ?`).bind(req.draftId).run();
+        await c.env.DB.prepare(`DELETE FROM drafts WHERE id = ? AND business_id = ?`)
+          .bind(req.draftId, req.businessId)
+          .run();
       }
 
       const recipients = [...req.to, ...(req.cc ?? []), ...(req.bcc ?? [])];
@@ -2552,7 +2760,7 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
       headers.set(
         'Content-Security-Policy',
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'",
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https: http:; connect-src 'self'; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'",
       );
       if (new URL(c.req.url).protocol === 'https:') {
         headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
