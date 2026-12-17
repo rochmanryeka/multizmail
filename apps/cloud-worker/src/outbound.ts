@@ -267,9 +267,12 @@ export async function dispatchCloudOutbound(
     method: 'POST',
     headers,
     body: JSON.stringify(buildPayloadForFormat(config.payloadFormat, email)),
-    redirect: 'error',
+    redirect: 'manual',
     signal: AbortSignal.timeout(OUTBOUND_FETCH_TIMEOUT_MS),
   });
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error(`Blocked unexpected HTTP redirect (${res.status}) from Custom HTTP Relay`);
+  }
   if (!res.ok) {
     throw new Error(`Custom HTTP Relay error (${res.status}): ${(await res.text()).slice(0, 300)}`);
   }

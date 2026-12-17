@@ -262,9 +262,12 @@ async function postToAppsScriptBridge(
     }
     finalRes = await fetchImpl(redirectCheck.url.toString(), {
       method: 'GET',
-      redirect: 'error',
+      redirect: 'manual',
       signal: AbortSignal.timeout(DRIVE_FETCH_TIMEOUT_MS),
     });
+    if (finalRes.status >= 300 && finalRes.status < 400) {
+      throw new Error('Blocked unexpected secondary redirect from Google Apps Script');
+    }
   }
 
   const rawText = await finalRes.text();

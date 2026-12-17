@@ -72,7 +72,7 @@ export async function sendHybridPushPing(
         'x-edge-signature': signature,
       },
       body,
-      redirect: 'error',
+      redirect: 'manual',
       signal: AbortSignal.timeout(4000),
     });
 
