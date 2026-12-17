@@ -1,10 +1,13 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
   CheckCircle2,
   Copy,
+  ExternalLink,
   Globe,
+  HardDrive,
+  KeyRound,
   Plus,
   RefreshCw,
   Send,
@@ -17,6 +20,7 @@ import {
   type BusinessDTO,
   type CustomHttpPayloadFormat,
   type DnsCheckResult,
+  type DriveSyncConfigSummaryDTO,
   type ProviderType,
   type SyncStatusDTO,
   type UpsertProviderInput,
@@ -24,7 +28,7 @@ import {
 import { api } from '../../lib/api.js';
 import { formatRelativeTime } from '../../lib/format.js';
 
-type SettingsTab = 'businesses' | 'providers' | 'dns' | 'sync';
+type SettingsTab = 'businesses' | 'providers' | 'dns' | 'drive' | 'sync';
 
 interface SettingsModalProps {
   open: boolean;
@@ -82,6 +86,38 @@ export function SettingsModal(props: SettingsModalProps) {
   const [dnsSelector, setDnsSelector] = useState('default');
   const [dnsResult, setDnsResult] = useState<DnsCheckResult | null>(null);
   const [checkingDns, setCheckingDns] = useState(false);
+
+  // Google Drive Archive Sync (Cloud mode)
+  const [driveSummary, setDriveSummary] = useState<DriveSyncConfigSummaryDTO | null>(null);
+  const [driveEnabled, setDriveEnabled] = useState(true);
+  const [driveWebhookUrl, setDriveWebhookUrl] = useState('');
+  const [driveSecret, setDriveSecret] = useState('');
+  const [driveRootFolder, setDriveRootFolder] = useState('MultiZmail Archive');
+  const [driveSyncInbound, setDriveSyncInbound] = useState(true);
+  const [driveSyncOutbound, setDriveSyncOutbound] = useState(true);
+  const [driveBusy, setDriveBusy] = useState(false);
+
+  useEffect(() => {
+    if (!open || appMode !== 'cloud' || tab !== 'drive') return;
+    let cancelled = false;
+    void api
+      .getDriveSync()
+      .then((res) => {
+        if (cancelled) return;
+        setDriveSummary(res);
+        setDriveEnabled(res.configured ? res.enabled : true);
+        setDriveWebhookUrl(res.webhookUrl);
+        setDriveRootFolder(res.rootFolderName || 'MultiZmail Archive');
+        setDriveSyncInbound(res.syncInbound);
+        setDriveSyncOutbound(res.syncOutbound);
+      })
+      .catch(() => {
+        // ignore if not available
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, appMode, tab]);
 
   if (!open) return null;
 
@@ -236,9 +272,97 @@ export function SettingsModal(props: SettingsModalProps) {
     }
   };
 
-  const copyText = (txt: string) => {
+  const copyText = (txt: string, label = 'Copied to clipboard.') => {
     void navigator.clipboard.writeText(txt);
-    showStatus('Copied DNS record to clipboard.');
+    showStatus(label);
+  };
+
+  const generateDriveSecret = () => {
+    const bytes = new Uint8Array(24);
+    crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    setDriveSecret(hex);
+    showStatus('Generated 48-char random secret. Copy it into Google Apps Script before saving.');
+  };
+
+  const handleSaveDriveSync = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setDriveBusy(true);
+    try {
+      const updated = await api.saveDriveSync({
+        enabled: driveEnabled,
+        webhookUrl: driveWebhookUrl.trim(),
+        secretToken: driveSecret.trim() || undefined,
+        rootFolderName: driveRootFolder.trim() || 'MultiZmail Archive',
+        syncInbound: driveSyncInbound,
+        syncOutbound: driveSyncOutbound,
+      });
+      setDriveSummary(updated);
+      setDriveSecret('');
+      showStatus('Google Drive Sync saved & encrypted with AES-256-GCM.');
+    } catch (err) {
+      showError(err);
+    } finally {
+      setDriveBusy(false);
+    }
+  };
+
+  const handleTestDriveSync = async () => {
+    setDriveBusy(true);
+    try {
+      const res = await api.testDriveSync();
+      const fresh = await api.getDriveSync();
+      setDriveSummary(fresh);
+      showStatus(
+        res.accountEmail ? `${res.message} (${res.accountEmail})` : res.message,
+      );
+    } catch (err) {
+      showError(err);
+    } finally {
+      setDriveBusy(false);
+    }
+  };
+
+  const handleBackfillDriveSync = async () => {
+    setDriveBusy(true);
+    try {
+      const res = await api.backfillDriveSync(10);
+      const fresh = await api.getDriveSync();
+      setDriveSummary(fresh);
+      if (res.failed > 0 && res.errors[0]) {
+        setErrorMsg(`Synced ${res.synced}/${res.attempted}, failed ${res.failed}: ${res.errors[0]}`);
+        setStatusMsg(null);
+      } else {
+        showStatus(
+          res.attempted === 0
+            ? 'All matching emails are already synced to Google Drive.'
+            : `Synced ${res.synced} email(s) to Google Drive. Remaining pending: ${res.remainingPending}.`,
+        );
+      }
+    } catch (err) {
+      showError(err);
+    } finally {
+      setDriveBusy(false);
+    }
+  };
+
+  const handleDeleteDriveSync = async () => {
+    if (!window.confirm('Disconnect Google Drive Sync? Existing archived files in Drive will remain intact.')) {
+      return;
+    }
+    setDriveBusy(true);
+    try {
+      await api.deleteDriveSync();
+      const fresh = await api.getDriveSync();
+      setDriveSummary(fresh);
+      setDriveWebhookUrl('');
+      setDriveSecret('');
+      showStatus('Google Drive Sync disconnected.');
+    } catch (err) {
+      showError(err);
+    } finally {
+      setDriveBusy(false);
+    }
   };
 
   const inputCls =
@@ -274,6 +398,9 @@ export function SettingsModal(props: SettingsModalProps) {
               ['businesses', 'Businesses & Identities', Building2],
               ['providers', 'Outbound Providers', Send],
               ['dns', 'DNS & Deliverability', Globe],
+              ...(appMode === 'cloud'
+                ? ([['drive', 'Google Drive', HardDrive]] as const)
+                : ([] as const)),
               ['sync', 'Sync & Tunnel', RefreshCw],
             ] as const
           ).map(([id, label, Icon]) => (
@@ -919,7 +1046,228 @@ export function SettingsModal(props: SettingsModalProps) {
             </div>
           )}
 
-          {/* TAB 4: SYNC & TUNNEL */}
+          {/* TAB 4: GOOGLE DRIVE ARCHIVE SYNC (CLOUD MODE) */}
+          {tab === 'drive' && appMode === 'cloud' && (
+            <div className="space-y-5 text-[13px]">
+              {/* Live status counters */}
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="rounded-md border border-[var(--hairline)] p-3">
+                  <div className="text-[11px] text-[var(--ink-muted)]">Status</div>
+                  <div className="mt-1 font-semibold text-[var(--ink-primary)]">
+                    {driveSummary?.configured
+                      ? driveSummary.enabled
+                        ? 'Active'
+                        : 'Paused'
+                      : 'Not Configured'}
+                  </div>
+                </div>
+                <div className="rounded-md border border-[var(--hairline)] p-3">
+                  <div className="text-[11px] text-[var(--ink-muted)]">Synced to Drive</div>
+                  <div className="mt-1 tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
+                    {driveSummary?.syncedCount ?? 0}
+                  </div>
+                </div>
+                <div className="rounded-md border border-[var(--hairline)] p-3">
+                  <div className="text-[11px] text-[var(--ink-muted)]">Pending / Retry</div>
+                  <div className="mt-1 tabular-nums font-semibold text-[var(--ink-primary)]">
+                    {driveSummary?.pendingCount ?? 0}
+                  </div>
+                </div>
+                <div className="rounded-md border border-[var(--hairline)] p-3">
+                  <div className="text-[11px] text-[var(--ink-muted)]">Last Sync</div>
+                  <div className="mt-1 text-[12px] font-medium text-[var(--ink-primary)]">
+                    {driveSummary?.lastSyncAt
+                      ? formatRelativeTime(driveSummary.lastSyncAt)
+                      : 'Never'}
+                  </div>
+                </div>
+              </div>
+
+              {driveSummary?.driveFolderUrl && (
+                <div className="flex items-center justify-between rounded-md border border-emerald-500/25 bg-emerald-500/10 px-3.5 py-2.5 text-[12px]">
+                  <span className="text-emerald-700 dark:text-emerald-300">
+                    Archive folder ready in Google Drive: <strong>{driveSummary.rootFolderName}</strong>
+                  </span>
+                  <a
+                    href={driveSummary.driveFolderUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-medium text-emerald-700 hover:underline dark:text-emerald-300"
+                  >
+                    <span>Open Folder</span>
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                </div>
+              )}
+
+              {driveSummary?.lastError && (
+                <div className="rounded-md border border-red-500/20 bg-red-500/10 p-3 text-[12px] text-red-600 dark:text-red-400">
+                  Last Drive sync error: {driveSummary.lastError}
+                </div>
+              )}
+
+              <form onSubmit={(e) => void handleSaveDriveSync(e)} className="space-y-4">
+                <div className="flex flex-wrap items-center gap-5">
+                  <label className="flex items-center gap-2 text-[12px] font-medium text-[var(--ink-primary)] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={driveEnabled}
+                      onChange={(e) => setDriveEnabled(e.target.checked)}
+                    />
+                    <span>Enable automatic Drive archive</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-[12px] text-[var(--ink-secondary)] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={driveSyncInbound}
+                      onChange={(e) => setDriveSyncInbound(e.target.checked)}
+                    />
+                    <span>Sync Inbound emails</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-[12px] text-[var(--ink-secondary)] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={driveSyncOutbound}
+                      onChange={(e) => setDriveSyncOutbound(e.target.checked)}
+                    />
+                    <span>Sync Outbound emails</span>
+                  </label>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
+                    Google Apps Script Web App URL (must end with /exec)
+                  </label>
+                  <input
+                    required
+                    type="url"
+                    value={driveWebhookUrl}
+                    onChange={(e) => setDriveWebhookUrl(e.target.value)}
+                    placeholder="https://script.google.com/macros/s/AKfycb.../exec"
+                    className={inputCls}
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
+                      Shared HMAC Secret {driveSummary?.hasSecret ? '(leave blank to keep existing)' : '(min 16 chars)'}
+                    </label>
+                    <div className="flex gap-1.5">
+                      <input
+                        required={!driveSummary?.hasSecret}
+                        type="text"
+                        value={driveSecret}
+                        onChange={(e) => setDriveSecret(e.target.value)}
+                        placeholder={driveSummary?.hasSecret ? '•••••••• (saved encrypted)' : 'Click Generate or paste secret'}
+                        className={inputCls}
+                      />
+                      <button
+                        type="button"
+                        onClick={generateDriveSecret}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-2.5 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-elevated)] cursor-pointer"
+                        title="Generate random secret"
+                      >
+                        <KeyRound className="h-3.5 w-3.5" />
+                        <span>Generate</span>
+                      </button>
+                      {driveSecret && (
+                        <button
+                          type="button"
+                          onClick={() => copyText(driveSecret, 'Secret copied to clipboard.')}
+                          className="inline-flex shrink-0 items-center rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-2 text-[11px] text-[var(--ink-primary)] hover:bg-[var(--surface-elevated)] cursor-pointer"
+                          title="Copy secret"
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
+                      Google Drive Root Folder Name
+                    </label>
+                    <input
+                      required
+                      value={driveRootFolder}
+                      onChange={(e) => setDriveRootFolder(e.target.value)}
+                      placeholder="MultiZmail Archive"
+                      className={inputCls}
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={driveBusy}
+                    className="rounded-md bg-[var(--accent)] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
+                  >
+                    Save Drive Sync
+                  </button>
+                  <button
+                    type="button"
+                    disabled={driveBusy || !driveSummary?.configured}
+                    onClick={() => void handleTestDriveSync()}
+                    className="rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-elevated)] disabled:opacity-50 cursor-pointer"
+                  >
+                    Test Connection
+                  </button>
+                  <button
+                    type="button"
+                    disabled={driveBusy || !driveSummary?.configured || !driveSummary.enabled}
+                    onClick={() => void handleBackfillDriveSync()}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-elevated)] disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>Sync Pending Now</span>
+                  </button>
+                  {driveSummary?.configured && (
+                    <button
+                      type="button"
+                      disabled={driveBusy}
+                      onClick={() => void handleDeleteDriveSync()}
+                      className="ml-auto rounded-md px-2.5 py-1.5 text-[12px] text-red-600 hover:bg-red-500/10 dark:text-red-400 cursor-pointer"
+                    >
+                      Disconnect
+                    </button>
+                  )}
+                </div>
+              </form>
+
+              <div className="rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] p-3.5 text-[12px] text-[var(--ink-secondary)] space-y-1.5">
+                <div className="font-semibold text-[var(--ink-primary)]">
+                  2-Minute Setup (Google Apps Script — 100% Free, Never Expires)
+                </div>
+                <ol className="list-decimal space-y-1 pl-4">
+                  <li>
+                    Open <code className="font-mono">https://script.google.com</code> while signed
+                    into your Google account (e.g. <code className="font-mono">zavigrid@gmail.com</code>).
+                  </li>
+                  <li>
+                    Create a new project and paste <code className="font-mono">scripts/google-drive-bridge.gs</code> from this repo.
+                  </li>
+                  <li>
+                    Click <strong>Generate</strong> above, paste that secret into{' '}
+                    <code className="font-mono">FALLBACK_SHARED_SECRET</code> (or Script Properties{' '}
+                    <code className="font-mono">SHARED_SECRET</code>).
+                  </li>
+                  <li>
+                    Click <strong>Deploy → New deployment → Web app</strong> (Execute as:{' '}
+                    <strong>Me</strong>, Who has access: <strong>Anyone</strong>), authorize Drive,
+                    copy the <code className="font-mono">/exec</code> URL here, then click{' '}
+                    <strong>Save Drive Sync</strong> and <strong>Test Connection</strong>.
+                  </li>
+                </ol>
+                <div className="pt-1 font-mono text-[11px] text-[var(--ink-muted)]">
+                  Drive layout: {driveRootFolder || 'MultiZmail Archive'}/&lt;domain&gt;/&lt;YYYY&gt;/&lt;MM&gt;/inbound|outbound/ (.eml + .json + attachments/)
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 5: SYNC & TUNNEL */}
           {tab === 'sync' && (
             <div className="space-y-4 text-[13px]">
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">

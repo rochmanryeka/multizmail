@@ -264,3 +264,36 @@ export type SseEventType =
   | 'send:completed'
   | 'send:failed'
   | 'ping';
+
+// --- Google Drive Archive Sync Contracts ---
+
+export interface DriveSyncConfigSummaryDTO {
+  configured: boolean;
+  enabled: boolean;
+  webhookUrl: string;
+  rootFolderName: string;
+  syncInbound: boolean;
+  syncOutbound: boolean;
+  hasSecret: boolean;
+  driveFolderUrl: string | null;
+  syncedCount: number;
+  failedCount: number;
+  pendingCount: number;
+  lastSyncAt: string | null;
+  lastError: string | null;
+}
+
+export interface DriveSyncTestResponse {
+  ok: boolean;
+  message: string;
+  folderUrl?: string | null;
+  accountEmail?: string | null;
+}
+
+export interface DriveSyncBackfillResponse {
+  attempted: number;
+  synced: number;
+  failed: number;
+  remainingPending: number;
+  errors: string[];
+}

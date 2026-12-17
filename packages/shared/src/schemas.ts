@@ -364,3 +364,57 @@ export const edgePushWebhookSchema = z.object({
 export const edgeAckRequestSchema = z.object({
   edgeIds: z.array(z.string().min(1)).max(100),
 });
+
+// --- Google Drive Archive Sync Schema ---
+
+export function validateGoogleAppsScriptUrl(
+  rawUrl: string,
+): { ok: true; url: URL } | { ok: false; reason: string } {
+  const safe = validateSafeHttpsUrl(rawUrl);
+  if (!safe.ok) return safe;
+  if (safe.url.hostname.toLowerCase() !== 'script.google.com') {
+    return {
+      ok: false,
+      reason: 'Google Apps Script Web App URL must be hosted on https://script.google.com',
+    };
+  }
+  if (!/^\/macros\/(?:u\/\d+\/)?s\/[A-Za-z0-9_-]+\/exec$/.test(safe.url.pathname)) {
+    return {
+      ok: false,
+      reason: 'URL must end with /macros/s/<deployment-id>/exec',
+    };
+  }
+  return { ok: true, url: safe.url };
+}
+
+export const upsertDriveSyncConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  webhookUrl: z
+    .string()
+    .trim()
+    .url('Google Apps Script Web App URL must be a valid https:// URL')
+    .superRefine((val, ctx) => {
+      const check = validateGoogleAppsScriptUrl(val);
+      if (!check.ok) {
+        ctx.addIssue({ code: 'custom', message: check.reason });
+      }
+    }),
+  secretToken: z
+    .string()
+    .trim()
+    .min(16, 'Shared secret must be at least 16 characters')
+    .max(256)
+    .refine((v) => !/[\r\n]/.test(v), 'Secret cannot contain newlines')
+    .optional(),
+  rootFolderName: z
+    .string()
+    .trim()
+    .min(1)
+    .max(80)
+    .regex(/^[^/\\:*?"<>|]+$/, 'Folder name cannot contain path characters')
+    .default('MultiZmail Archive'),
+  syncInbound: z.boolean().default(true),
+  syncOutbound: z.boolean().default(true),
+});
+
+export type UpsertDriveSyncConfigInput = z.infer<typeof upsertDriveSyncConfigSchema>;

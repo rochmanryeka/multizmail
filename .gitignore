@@ -4,6 +4,7 @@
 .env.*.local
 wrangler.prod.toml
 wrangler.local.toml
+wrangler.*.toml
 
 # Local persistent mail data
 data/

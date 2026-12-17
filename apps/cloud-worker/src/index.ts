@@ -14,6 +14,7 @@ import {
   updateIdentityInputSchema,
   updateLabelSchema,
   upsertDraftSchema,
+  upsertDriveSyncConfigSchema,
   upsertProviderSchema,
   type AttachmentDTO,
   type AuthResults,
@@ -51,6 +52,14 @@ import {
   verifySessionToken,
 } from './crypto.js';
 import { checkDomainDnsCloud } from './dns.js';
+import {
+  deleteDriveSyncConfig,
+  getDriveSyncSummary,
+  saveDriveSyncConfig,
+  syncMessageToDrive,
+  syncPendingMessagesToDrive,
+  testDriveSyncConnection,
+} from './drive-sync.js';
 import { handleCloudInboundEmail } from './email-handler.js';
 import {
   dispatchCloudOutbound,
@@ -369,6 +378,8 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
         method === 'DELETE' ||
         c.req.path === '/api/auth/logout' ||
         c.req.path === '/api/sync/trigger' ||
+        c.req.path === '/api/drive-sync/test' ||
+        c.req.path === '/api/drive-sync/backfill' ||
         c.req.path.endsWith('/provider/test');
       const ct = (c.req.header('content-type') ?? '').toLowerCase();
       if (!isMultipartRoute && !isBodylessAction && !ct.includes('application/json')) {
@@ -2118,6 +2129,14 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
 
       await recalculateThreadStatsD1(c.env.DB, threadId);
 
+      // Non-blocking automatic Google Drive archive sync for outbound email
+      const driveJob = syncMessageToDrive(c.env, messageId, fetchImpl);
+      try {
+        c.executionCtx.waitUntil(driveJob);
+      } catch {
+        void driveJob;
+      }
+
       const response: SendEmailResponse = {
         queueId: sent.providerMessageId,
         status: 'sending',
@@ -2300,6 +2319,63 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
     });
   });
 
+  // --- Google Drive Archive Sync (Apps Script Bridge, AES-256-GCM encrypted config) ---
+
+  app.get('/api/drive-sync', async (c) => {
+    const summary = await getDriveSyncSummary(c.env);
+    return c.json(summary);
+  });
+
+  app.put('/api/drive-sync', async (c) => {
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const parsed = upsertDriveSyncConfigSchema.safeParse(raw.data);
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+    try {
+      const summary = await saveDriveSyncConfig(c.env, parsed.data);
+      return c.json(summary);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to save Google Drive config';
+      return c.json({ error: 'VALIDATION_ERROR', message: msg }, 400);
+    }
+  });
+
+  app.delete('/api/drive-sync', async (c) => {
+    await deleteDriveSyncConfig(c.env);
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/drive-sync/test', async (c) => {
+    try {
+      const result = await testDriveSyncConnection(c.env, fetchImpl);
+      return c.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google Drive connection test failed';
+      return c.json({ ok: false, error: 'DRIVE_TEST_FAILED', message: msg }, 400);
+    }
+  });
+
+  app.post('/api/drive-sync/backfill', async (c) => {
+    let limit = 10;
+    try {
+      const body = (await c.req.json()) as { limit?: number };
+      if (typeof body?.limit === 'number' && Number.isFinite(body.limit)) {
+        limit = body.limit;
+      }
+    } catch {
+      // empty body is allowed
+    }
+    try {
+      const result = await syncPendingMessagesToDrive(c.env, limit, fetchImpl);
+      return c.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google Drive backfill failed';
+      return c.json({ error: 'DRIVE_BACKFILL_FAILED', message: msg }, 400);
+    }
+  });
+
   // Fallback: serve React SPA static assets from Cloudflare Workers Assets with strict security headers
   app.all('*', async (c) => {
     if (c.req.path.startsWith('/api/')) {
@@ -2334,8 +2410,16 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
 const defaultApp = createCloudApp();
 
 export default {
-  async email(message: IncomingEmailMessage, env: CloudEnv): Promise<void> {
-    await handleCloudInboundEmail(message, env);
+  async email(
+    message: IncomingEmailMessage,
+    env: CloudEnv,
+    ctx: ExecutionContext,
+  ): Promise<void> {
+    const res = await handleCloudInboundEmail(message, env);
+    if (res.status === 'imported' && res.messageId) {
+      // Non-blocking background sync to Google Drive so inbound email never bounces or delays
+      ctx.waitUntil(syncMessageToDrive(env, res.messageId));
+    }
   },
 
   async fetch(request: Request, env: CloudEnv, ctx: ExecutionContext): Promise<Response> {

@@ -8,6 +8,9 @@ import type {
   ContactDTO,
   DnsCheckResult,
   DraftDTO,
+  DriveSyncBackfillResponse,
+  DriveSyncConfigSummaryDTO,
+  DriveSyncTestResponse,
   IdentityDTO,
   LabelDTO,
   OriginalMessageDTO,
@@ -17,6 +20,7 @@ import type {
   SyncStatusDTO,
   ThreadDetailDTO,
   ThreadListResponse,
+  UpsertDriveSyncConfigInput,
   UpsertProviderInput,
 } from '@multibiz/shared';
 
@@ -247,6 +251,22 @@ export const api = {
     const qs = dkimSelector ? `?dkimSelector=${encodeURIComponent(dkimSelector)}` : '';
     return request<DnsCheckResult>(`/api/businesses/${businessId}/dns-check${qs}`);
   },
+
+  // Google Drive Archive Sync (Cloud mode)
+  getDriveSync: () => request<DriveSyncConfigSummaryDTO>('/api/drive-sync'),
+  saveDriveSync: (payload: UpsertDriveSyncConfigInput) =>
+    request<DriveSyncConfigSummaryDTO>('/api/drive-sync', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteDriveSync: () => request<{ ok: boolean }>('/api/drive-sync', { method: 'DELETE' }),
+  testDriveSync: () =>
+    request<DriveSyncTestResponse>('/api/drive-sync/test', { method: 'POST' }),
+  backfillDriveSync: (limit = 10) =>
+    request<DriveSyncBackfillResponse>('/api/drive-sync/backfill', {
+      method: 'POST',
+      body: JSON.stringify({ limit }),
+    }),
 };
 
 export function useRealtimeEvents(enabled: boolean) {

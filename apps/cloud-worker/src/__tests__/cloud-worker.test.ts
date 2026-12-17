@@ -12,6 +12,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATION_SQL = [
   fs.readFileSync(path.resolve(__dirname, '../../migrations/0001_cloud_init.sql'), 'utf8'),
   fs.readFileSync(path.resolve(__dirname, '../../migrations/0002_security_hardening.sql'), 'utf8'),
+  fs.readFileSync(path.resolve(__dirname, '../../migrations/0003_drive_sync.sql'), 'utf8'),
 ].join('\n');
 
 /**
@@ -872,5 +873,194 @@ describe('Full-Cloud Cloudflare Worker (Free Tier D1 + HTTP Relays)', () => {
       rotatedEnv,
     );
     expect(afterRotate.status).toBe(401);
+  });
+
+  it('archives inbound and outbound emails (.eml + json + attachments) to Google Drive via HMAC-signed Apps Script bridge with safe 302 handling', async () => {
+    const drivePosts: Array<Record<string, unknown>> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+
+      // Simulate Google Apps Script POST -> 302 redirect to script.googleusercontent.com
+      if (url === 'https://script.google.com/macros/s/AKfycbTestBridge123/exec') {
+        const parsedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        drivePosts.push(parsedBody);
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: 'https://script.googleusercontent.com/macros/echo?user_content_key=mock',
+          },
+        });
+      }
+
+      if (url.startsWith('https://script.googleusercontent.com/macros/echo')) {
+        const last = drivePosts[drivePosts.length - 1]!;
+        if (last.action === 'ping') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              message: 'Connected to Google Drive folder "MultiZmail Archive"',
+              rootFolderUrl: 'https://drive.google.com/drive/folders/root123',
+              accountEmail: 'zavigrid@gmail.com',
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            rootFolderUrl: 'https://drive.google.com/drive/folders/root123',
+            folderUrl: 'https://drive.google.com/drive/folders/msgdir456',
+            emlFileId: 'drive_file_eml_1',
+          }),
+          { status: 200 },
+        );
+      }
+
+      return new Response(JSON.stringify({ messageId: 'brevo_msg_1' }), { status: 201 });
+    };
+
+    const app = createCloudApp(mockFetch);
+    const cookie = await loginAndGetCookie(app);
+
+    // 1. Reject non-script.google.com webhook URLs
+    const badDrive = await app.fetch(
+      new Request('https://mail.example.com/api/drive-sync', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          enabled: true,
+          webhookUrl: 'https://evil.example.com/hook',
+          secretToken: 'super-secret-drive-token-123456',
+          rootFolderName: 'MultiZmail Archive',
+        }),
+      }),
+      env,
+    );
+    expect(badDrive.status).toBe(400);
+
+    // 2. Save valid Apps Script Bridge config (encrypted at rest, never leaks secret)
+    const saveRes = await app.fetch(
+      new Request('https://mail.example.com/api/drive-sync', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          enabled: true,
+          webhookUrl: 'https://script.google.com/macros/s/AKfycbTestBridge123/exec',
+          secretToken: 'super-secret-drive-token-123456',
+          rootFolderName: 'MultiZmail Archive',
+          syncInbound: true,
+          syncOutbound: true,
+        }),
+      }),
+      env,
+    );
+    expect(saveRes.status).toBe(200);
+    const saveText = await saveRes.text();
+    expect(saveText).not.toContain('super-secret-drive-token-123456');
+
+    // 3. Test connection (follows 302 to script.googleusercontent.com & verifies HMAC)
+    const testRes = await app.fetch(
+      new Request('https://mail.example.com/api/drive-sync/test', {
+        method: 'POST',
+        headers: { cookie },
+      }),
+      env,
+    );
+    expect(testRes.status).toBe(200);
+    const testJson = (await testRes.json()) as {
+      ok: boolean;
+      folderUrl: string;
+      accountEmail: string;
+    };
+    expect(testJson.ok).toBe(true);
+    expect(testJson.folderUrl).toBe('https://drive.google.com/drive/folders/root123');
+    expect(testJson.accountEmail).toBe('zavigrid@gmail.com');
+
+    // 4. Create business + ingest inbound multipart email with attachment, then backfill to Drive
+    const bizRes = await app.fetch(
+      new Request('https://mail.example.com/api/businesses', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          name: 'Zavi Grid',
+          domain: 'zavgrid.com',
+          color: '#2563EB',
+          defaultIdentity: { email: 'hello@zavgrid.com', displayName: 'Zavi', isDefault: true },
+        }),
+      }),
+      env,
+    );
+    expect(bizRes.status).toBe(201);
+
+    const boundary = '----DRV_BOUNDARY';
+    const eml = [
+      'From: Client <client@partner.io>',
+      'To: hello@zavgrid.com',
+      'Subject: Invoice Dec 2026',
+      'Date: Thu, 17 Dec 2026 09:00:00 +0000',
+      'Message-ID: <drv-1@partner.io>',
+      'MIME-Version: 1.0',
+      `Content-Type: multipart/mixed; boundary="${boundary}"`,
+      '',
+      `--${boundary}`,
+      'Content-Type: text/plain; charset=utf-8',
+      '',
+      'Attached invoice.',
+      `--${boundary}`,
+      'Content-Type: application/pdf; name="invoice.pdf"',
+      'Content-Disposition: attachment; filename="invoice.pdf"',
+      'Content-Transfer-Encoding: base64',
+      '',
+      Buffer.from('%PDF-1.4 mock', 'utf8').toString('base64'),
+      `--${boundary}--`,
+    ].join('\r\n');
+
+    const ing = await handleCloudInboundEmail(
+      makeIncomingEmail(eml, 'client@partner.io', 'hello@zavgrid.com'),
+      env,
+    );
+    expect(ing.status).toBe('imported');
+
+    const bfRes = await app.fetch(
+      new Request('https://mail.example.com/api/drive-sync/backfill', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({ limit: 10 }),
+      }),
+      env,
+    );
+    expect(bfRes.status).toBe(200);
+    const bfJson = (await bfRes.json()) as { attempted: number; synced: number; failed: number };
+    expect(bfJson.attempted).toBe(1);
+    expect(bfJson.synced).toBe(1);
+    expect(bfJson.failed).toBe(0);
+
+    // Verify archived payload has .eml base64, metadata JSON, attachment, and HMAC signature
+    const archivePayload = drivePosts[drivePosts.length - 1] as {
+      action: string;
+      domain: string;
+      direction: string;
+      emlBase64: string;
+      auth: { timestamp: number; signature: string };
+      attachments: Array<{ filename: string }>;
+    };
+    expect(archivePayload.action).toBe('archive_email');
+    expect(archivePayload.domain).toBe('zavgrid.com');
+    expect(archivePayload.direction).toBe('inbound');
+    expect(archivePayload.emlBase64.length).toBeGreaterThan(20);
+    expect(archivePayload.auth.signature).toMatch(/^[0-9a-f]{64}$/);
+    expect(archivePayload.attachments[0]?.filename).toBe('invoice.pdf');
+
+    // Second backfill is idempotent (0 remaining pending)
+    const bfAgain = await app.fetch(
+      new Request('https://mail.example.com/api/drive-sync/backfill', {
+        method: 'POST',
+        headers: { cookie },
+      }),
+      env,
+    );
+    const bfAgainJson = (await bfAgain.json()) as { attempted: number; remainingPending: number };
+    expect(bfAgainJson.attempted).toBe(0);
+    expect(bfAgainJson.remainingPending).toBe(0);
   });
 });
