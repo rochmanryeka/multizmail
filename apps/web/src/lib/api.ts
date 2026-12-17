@@ -19,6 +19,7 @@ import type {
   OutboundProviderSummaryDTO,
   SendEmailRequest,
   SendEmailResponse,
+  StorageUsageDTO,
   SyncStatusDTO,
   ThreadDetailDTO,
   ThreadListResponse,
@@ -242,8 +243,9 @@ export const api = {
     return request<{ items: ContactDTO[] }>(`/api/contacts?${sp.toString()}`);
   },
 
-  // Sync & DNS
+  // Sync, Storage & DNS
   getSyncStatus: () => request<SyncStatusDTO>('/api/sync/status'),
+  getStorageUsage: () => request<StorageUsageDTO>('/api/storage/usage'),
   triggerSync: () =>
     request<{ importedCount: number; ackedCount: number; status: SyncStatusDTO }>(
       '/api/sync/trigger',
@@ -292,6 +294,7 @@ export function useRealtimeEvents(enabled: boolean) {
       void queryClient.invalidateQueries({ queryKey: ['thread'] });
       void queryClient.invalidateQueries({ queryKey: ['businesses'] });
       void queryClient.invalidateQueries({ queryKey: ['sync-status'] });
+      void queryClient.invalidateQueries({ queryKey: ['storage-usage'] });
       void queryClient.invalidateQueries({ queryKey: ['drafts'] });
     };
 

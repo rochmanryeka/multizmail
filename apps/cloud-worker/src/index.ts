@@ -31,7 +31,9 @@ import {
   type OutboundProviderSummaryDTO,
   type ProviderType,
   type SendEmailResponse,
+  type StorageHealthLevel,
   type StorageMode,
+  type StorageUsageDTO,
   type SyncStatusDTO,
   type ThreadDetailDTO,
   type ThreadListResponse,
@@ -2280,6 +2282,129 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
     }
     const items = [...byEmail.values()].slice(0, 20);
     return c.json({ items });
+  });
+
+  app.get('/api/storage/usage', async (c) => {
+    const D1_FREE_LIMIT_BYTES = 500 * 1024 * 1024; // 500 MB per D1 database on Cloudflare Free Tier
+    const storageMode = resolveStorageMode(c.env);
+
+    const msgAll = await c.env.DB.prepare(
+      `SELECT
+         COUNT(*) AS cnt,
+         COALESCE(SUM(LENGTH(body_text) + LENGTH(body_html) + LENGTH(headers_json) + LENGTH(subject)), 0) AS bytes
+       FROM messages`,
+    ).all<{ cnt: number; bytes: number }>();
+
+    const blobRow = await c.env.DB.prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN blob_key LIKE 'raw/%' THEN LENGTH(data_base64) ELSE 0 END), 0) AS raw_bytes,
+         COALESCE(SUM(CASE WHEN blob_key NOT LIKE 'raw/%' THEN LENGTH(data_base64) ELSE 0 END), 0) AS att_bytes,
+         COUNT(DISTINCT CASE WHEN blob_key LIKE 'raw/%' THEN blob_key END) AS raw_count
+       FROM blob_chunks`,
+    ).first<{ raw_bytes: number; att_bytes: number; raw_count: number }>();
+
+    const threadRow = await c.env.DB.prepare(
+      `SELECT
+         COUNT(*) AS total,
+         COALESCE(SUM(CASE WHEN folder = 'trash' THEN 1 ELSE 0 END), 0) AS trash_cnt,
+         COALESCE(SUM(CASE WHEN folder = 'spam' THEN 1 ELSE 0 END), 0) AS spam_cnt
+       FROM threads`,
+    ).first<{ total: number; trash_cnt: number; spam_cnt: number }>();
+
+    const attRow = await c.env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM attachments`,
+    ).first<{ cnt: number }>();
+
+    let driveSyncedMessages = 0;
+    let prunableRawBlobBytes = 0;
+    try {
+      const driveRow = await c.env.DB.prepare(
+        `SELECT
+           COUNT(*) AS synced_cnt,
+           COALESCE(SUM(
+             (SELECT SUM(LENGTH(bc.data_base64)) FROM blob_chunks bc WHERE bc.blob_key = m.raw_blob_key)
+           ), 0) AS prunable_bytes
+         FROM drive_sync_log d
+         JOIN messages m ON m.id = d.message_id
+         WHERE d.status = 'synced'`,
+      ).first<{ synced_cnt: number; prunable_bytes: number }>();
+      driveSyncedMessages = Number(driveRow?.synced_cnt ?? 0);
+      prunableRawBlobBytes = Number(driveRow?.prunable_bytes ?? 0);
+    } catch {
+      // Migration 0003 may not be applied yet on older DBs
+    }
+
+    const messagesCount = Number(msgAll.results[0]?.cnt ?? 0);
+    const messagesBytes = Number(msgAll.results[0]?.bytes ?? 0);
+    const rawBlobsBytes = Number(blobRow?.raw_bytes ?? 0);
+    const attachmentBlobsBytes = Number(blobRow?.att_bytes ?? 0);
+    const rawBlobCount = Number(blobRow?.raw_count ?? 0);
+    const logicalSum = messagesBytes + rawBlobsBytes + attachmentBlobsBytes;
+
+    // Prefer exact Cloudflare D1 database size from D1Result.meta.size_after; fallback to SQLite PRAGMA
+    const metaSizeAfter = (msgAll as { meta?: { size_after?: unknown } }).meta?.size_after;
+    let usedBytes = 0;
+    let sizeSource: StorageUsageDTO['sizeSource'] = 'estimated';
+
+    if (typeof metaSizeAfter === 'number' && Number.isFinite(metaSizeAfter) && metaSizeAfter > 0) {
+      usedBytes = metaSizeAfter;
+      sizeSource = 'd1_meta';
+    } else {
+      try {
+        const pcRow = await c.env.DB.prepare('PRAGMA page_count').first<{ page_count?: number }>();
+        const psRow = await c.env.DB.prepare('PRAGMA page_size').first<{ page_size?: number }>();
+        const pageCount = Number(pcRow?.page_count ?? 0);
+        const pageSize = Number(psRow?.page_size ?? 0);
+        if (pageCount > 0 && pageSize > 0) {
+          usedBytes = pageCount * pageSize;
+          sizeSource = 'sqlite_pragma';
+        }
+      } catch {
+        // PRAGMA unsupported or restricted; fall through to estimated logical sum
+      }
+    }
+
+    if (usedBytes <= 0) {
+      usedBytes = logicalSum;
+      sizeSource = 'estimated';
+    }
+
+    const otherBytes = Math.max(0, usedBytes - logicalSum);
+    const percentUsed = Math.min(
+      100,
+      Math.round((usedBytes / D1_FREE_LIMIT_BYTES) * 10000) / 100,
+    );
+    const health: StorageHealthLevel =
+      percentUsed >= 85 ? 'critical' : percentUsed >= 70 ? 'warning' : 'healthy';
+
+    const payload: StorageUsageDTO = {
+      mode: 'cloud',
+      storageMode,
+      usedBytes,
+      limitBytes: D1_FREE_LIMIT_BYTES,
+      percentUsed,
+      sizeSource,
+      health,
+      breakdown: {
+        messagesBytes,
+        rawBlobsBytes,
+        attachmentBlobsBytes,
+        otherBytes,
+      },
+      counts: {
+        threads: Number(threadRow?.total ?? 0),
+        messages: messagesCount,
+        attachments: Number(attRow?.cnt ?? 0),
+        rawBlobCount,
+        trashThreads: Number(threadRow?.trash_cnt ?? 0),
+        spamThreads: Number(threadRow?.spam_cnt ?? 0),
+        driveSyncedMessages,
+        prunableRawBlobBytes,
+      },
+      measuredAt: new Date().toISOString(),
+    };
+
+    return c.json(payload);
   });
 
   // --- Cloud Status (always live, no local sync queue needed) ---

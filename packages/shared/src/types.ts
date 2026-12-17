@@ -332,3 +332,34 @@ export interface DriveRestoreResponse {
   entries: DriveRestoreLogEntry[];
   errors: string[];
 }
+
+// --- Storage Monitor Contracts (Cloudflare D1 / Local SQLite) ---
+
+export type StorageHealthLevel = 'healthy' | 'warning' | 'critical';
+
+export interface StorageUsageDTO {
+  mode: 'cloud' | 'local';
+  storageMode: StorageMode;
+  usedBytes: number;
+  limitBytes: number;
+  percentUsed: number;
+  sizeSource: 'd1_meta' | 'sqlite_pragma' | 'estimated';
+  health: StorageHealthLevel;
+  breakdown: {
+    messagesBytes: number;
+    rawBlobsBytes: number;
+    attachmentBlobsBytes: number;
+    otherBytes: number;
+  };
+  counts: {
+    threads: number;
+    messages: number;
+    attachments: number;
+    rawBlobCount: number;
+    trashThreads: number;
+    spamThreads: number;
+    driveSyncedMessages: number;
+    prunableRawBlobBytes: number;
+  };
+  measuredAt: string;
+}

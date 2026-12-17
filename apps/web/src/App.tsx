@@ -19,7 +19,7 @@ import { Sidebar, type NavFolder } from './components/layout/Sidebar.js';
 import { TopSearchBar } from './components/layout/TopSearchBar.js';
 import { sanitizeEmailHtml } from './components/reader/SandboxedEmailFrame.js';
 import { ThreadView } from './components/reader/ThreadView.js';
-import { SettingsModal } from './components/settings/SettingsModal.js';
+import { SettingsModal, type SettingsTab } from './components/settings/SettingsModal.js';
 import { ThreadList } from './components/threads/ThreadList.js';
 import { api, useRealtimeEvents } from './lib/api.js';
 import { useGmailShortcuts } from './lib/shortcuts.js';
@@ -70,8 +70,14 @@ export function App() {
   } | null>(null);
   const [sendErrorBanner, setSendErrorBanner] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('businesses');
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+
+  const openSettingsAt = useCallback((initialTab: SettingsTab = 'businesses') => {
+    setSettingsInitialTab(initialTab);
+    setSettingsOpen(true);
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -120,6 +126,12 @@ export function App() {
     enabled: isAuthenticated,
     refetchInterval: 30_000,
   });
+  const storageUsageQuery = useQuery({
+    queryKey: ['storage-usage'],
+    queryFn: api.getStorageUsage,
+    enabled: isAuthenticated,
+    refetchInterval: 60_000,
+  });
 
   const threadsQuery = useQuery({
     queryKey: [
@@ -160,6 +172,7 @@ export function App() {
     void queryClient.invalidateQueries({ queryKey: ['labels'] });
     void queryClient.invalidateQueries({ queryKey: ['drafts'] });
     void queryClient.invalidateQueries({ queryKey: ['sync-status'] });
+    void queryClient.invalidateQueries({ queryKey: ['storage-usage'] });
   }, [queryClient]);
 
   const syncMutation = useMutation({
@@ -528,7 +541,7 @@ export function App() {
         onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
         onOpenShortcuts={() => setShortcutsOpen(true)}
         onOpenCommandPalette={() => setPaletteOpen(true)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => openSettingsAt('businesses')}
         appMode={appMode}
         syncStatus={syncStatusQuery.data}
         onLogout={
@@ -571,8 +584,10 @@ export function App() {
             void queryClient.invalidateQueries({ queryKey: ['labels'] });
           }}
           draftCount={drafts.length}
+          storageUsage={storageUsageQuery.data}
           onCompose={openNewComposer}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => openSettingsAt('businesses')}
+          onOpenStorage={() => openSettingsAt('sync')}
         />
 
         {/* Gmail Rounded Main Workspace Surface */}
@@ -692,11 +707,15 @@ export function App() {
       {/* Modals */}
       <SettingsModal
         open={settingsOpen}
+        initialTab={settingsInitialTab}
         onClose={() => setSettingsOpen(false)}
         businesses={businesses}
         syncStatus={syncStatusQuery.data}
+        storageUsage={storageUsageQuery.data}
+        storageLoading={storageUsageQuery.isFetching}
         appMode={appMode}
         onRefreshData={refreshAll}
+        onRefreshStorage={() => void storageUsageQuery.refetch()}
         onTriggerSync={() => syncMutation.mutate()}
       />
 

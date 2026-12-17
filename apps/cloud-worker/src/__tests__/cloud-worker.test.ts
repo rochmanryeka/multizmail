@@ -1355,4 +1355,68 @@ describe('Full-Cloud Cloudflare Worker (Free Tier D1 + HTTP Relays)', () => {
     expect(againJson.messagesRestored).toBe(0);
     expect(againJson.messagesSkipped).toBe(2);
   });
+
+  it('reports accurate D1 storage usage breakdown and percentage via GET /api/storage/usage', async () => {
+    const app = createCloudApp();
+    const cookie = await loginAndGetCookie(app);
+
+    await app.fetch(
+      new Request('https://mail.example.com/api/businesses', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          name: 'Storage Corp',
+          domain: 'storage.example.com',
+          defaultIdentity: { email: 'ops@storage.example.com', displayName: 'Storage Ops' },
+        }),
+      }),
+      env,
+    );
+
+    const rawEml = [
+      'From: Client <client@other.com>',
+      'To: ops@storage.example.com',
+      'Subject: Storage Usage Probe',
+      'Message-ID: <storage-probe-1@other.com>',
+      'Date: Tue, 03 Mar 2026 09:00:00 +0000',
+      'Content-Type: text/plain; charset=utf-8',
+      '',
+      'A'.repeat(2048),
+    ].join('\r\n');
+    await handleCloudInboundEmail(
+      makeIncomingEmail(rawEml, 'client@other.com', 'ops@storage.example.com'),
+      env,
+    );
+
+    const res = await app.fetch(
+      new Request('https://mail.example.com/api/storage/usage', {
+        headers: { cookie },
+      }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    const usage = (await res.json()) as {
+      mode: string;
+      storageMode: string;
+      usedBytes: number;
+      limitBytes: number;
+      percentUsed: number;
+      health: string;
+      breakdown: { messagesBytes: number; rawBlobsBytes: number; attachmentBlobsBytes: number };
+      counts: { threads: number; messages: number; rawBlobCount: number };
+    };
+
+    expect(usage.mode).toBe('cloud');
+    expect(usage.storageMode).toBe('d1_only');
+    expect(usage.limitBytes).toBe(500 * 1024 * 1024);
+    expect(usage.usedBytes).toBeGreaterThan(0);
+    expect(usage.percentUsed).toBeGreaterThanOrEqual(0);
+    expect(usage.percentUsed).toBeLessThan(1);
+    expect(usage.health).toBe('healthy');
+    expect(usage.breakdown.messagesBytes).toBeGreaterThanOrEqual(2048);
+    expect(usage.breakdown.rawBlobsBytes).toBeGreaterThan(2048);
+    expect(usage.counts.threads).toBe(1);
+    expect(usage.counts.messages).toBe(1);
+    expect(usage.counts.rawBlobCount).toBe(1);
+  });
 });

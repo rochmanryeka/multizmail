@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   AlertOctagon,
   Archive,
+  Database,
   FileText,
   Inbox,
   Layers,
@@ -12,7 +13,8 @@ import {
   Tag,
   Trash2,
 } from 'lucide-react';
-import type { BusinessDTO, LabelDTO } from '@multibiz/shared';
+import type { BusinessDTO, LabelDTO, StorageUsageDTO } from '@multibiz/shared';
+import { formatBytes } from '../../lib/format.js';
 
 export type NavFolder =
   | 'inbox'
@@ -36,8 +38,10 @@ interface SidebarProps {
   onSelectLabel: (labelId: string | null) => void;
   onCreateLabel: (name: string, color: string) => Promise<void>;
   draftCount: number;
+  storageUsage?: StorageUsageDTO;
   onCompose: () => void;
   onOpenSettings: () => void;
+  onOpenStorage: () => void;
 }
 
 const FOLDERS: Array<{ id: NavFolder; label: string; icon: typeof Inbox }> = [
@@ -66,8 +70,10 @@ export function Sidebar(props: SidebarProps) {
     onSelectLabel,
     onCreateLabel,
     draftCount,
+    storageUsage,
     onCompose,
     onOpenSettings,
+    onOpenStorage,
   } = props;
 
   const [addingLabel, setAddingLabel] = useState(false);
@@ -304,6 +310,86 @@ export function Sidebar(props: SidebarProps) {
             </div>
           </div>
         )}
+
+        {/* Storage Usage Monitor Bar (below Labels) */}
+        {storageUsage && !collapsed && (() => {
+          const pct = Math.min(100, Math.max(0, storageUsage.percentUsed));
+          const displayPct = pct > 0 && pct < 0.1 ? '<0.1%' : `${pct.toFixed(pct >= 10 ? 0 : 1)}%`;
+          const barColor =
+            storageUsage.health === 'critical'
+              ? 'bg-red-500'
+              : storageUsage.health === 'warning'
+                ? 'bg-amber-500'
+                : 'bg-[var(--accent)]';
+          const pctTextColor =
+            storageUsage.health === 'critical'
+              ? 'text-red-600 dark:text-red-400 font-semibold'
+              : storageUsage.health === 'warning'
+                ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                : 'text-[var(--ink-secondary)] font-medium';
+          const visualWidth = storageUsage.usedBytes > 0 ? Math.max(2, pct) : 0;
+
+          return (
+            <div className="mt-5 px-4">
+              <div className="border-t border-[var(--hairline)] pt-3.5">
+                <button
+                  type="button"
+                  onClick={onOpenStorage}
+                  title="Open Storage Monitor in Settings"
+                  className="group w-full rounded-xl px-2 py-2 text-left transition-colors hover:bg-black/5 dark:hover:bg-white/8 cursor-pointer"
+                >
+                  <div className="flex items-center justify-between text-[12px]">
+                    <span className="flex items-center gap-1.5 font-medium text-[var(--ink-secondary)] group-hover:text-[var(--ink-primary)]">
+                      <Database className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
+                      <span>{storageUsage.mode === 'cloud' ? 'D1 Storage' : 'Storage'}</span>
+                    </span>
+                    <span className={`tabular-nums text-[11px] ${pctTextColor}`}>
+                      {displayPct}
+                    </span>
+                  </div>
+                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-black/8 dark:bg-white/12">
+                    <div
+                      className={`h-full rounded-full transition-all duration-300 ${barColor}`}
+                      style={{ width: `${visualWidth}%` }}
+                    />
+                  </div>
+                  <div className="mt-1.5 flex items-center justify-between text-[11px] text-[var(--ink-muted)] tabular-nums">
+                    <span>
+                      {formatBytes(storageUsage.usedBytes)} of {formatBytes(storageUsage.limitBytes)}
+                    </span>
+                  </div>
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
+        {storageUsage && collapsed && (() => {
+          const pct = Math.min(100, Math.max(0, storageUsage.percentUsed));
+          const displayPct = pct > 0 && pct < 0.1 ? '<0.1%' : `${pct.toFixed(0)}%`;
+          const iconColor =
+            storageUsage.health === 'critical'
+              ? 'text-red-500'
+              : storageUsage.health === 'warning'
+                ? 'text-amber-500'
+                : 'text-[var(--ink-muted)]';
+
+          return (
+            <div className="mt-4 flex justify-center px-2">
+              <button
+                type="button"
+                onClick={onOpenStorage}
+                title={`Storage: ${formatBytes(storageUsage.usedBytes)} / ${formatBytes(storageUsage.limitBytes)} (${displayPct})`}
+                className="flex flex-col items-center gap-1 rounded-xl p-2 hover:bg-black/5 dark:hover:bg-white/8 cursor-pointer"
+              >
+                <Database className={`h-4 w-4 ${iconColor}`} />
+                <span className="tabular-nums text-[10px] font-medium text-[var(--ink-muted)]">
+                  {displayPct}
+                </span>
+              </button>
+            </div>
+          );
+        })()}
       </div>
     </aside>
   );

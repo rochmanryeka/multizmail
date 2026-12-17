@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
+import type { StorageHealthLevel, StorageUsageDTO } from '@multibiz/shared';
 import type { DbClient } from './db/client.js';
 import type { DnsResolverLike } from './dns/checker.js';
 import type { OutboundRouter } from './outbound/router.js';
@@ -153,6 +154,69 @@ export function createApp(options: CreateAppOptions): Hono {
       mode: 'local',
     }),
   );
+
+  app.get('/api/storage/usage', (c) => {
+    const LOCAL_REFERENCE_LIMIT_BYTES = 5 * 1024 * 1024 * 1024; // 5 GB reference bar for local SQLite
+    const msgRow = options.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS cnt,
+           COALESCE(SUM(LENGTH(body_text) + LENGTH(body_html) + LENGTH(headers_json) + LENGTH(subject)), 0) AS bytes
+         FROM messages`,
+      )
+      .get() as { cnt: number; bytes: number };
+    const threadRow = options.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total,
+           COALESCE(SUM(CASE WHEN folder = 'trash' THEN 1 ELSE 0 END), 0) AS trash_cnt,
+           COALESCE(SUM(CASE WHEN folder = 'spam' THEN 1 ELSE 0 END), 0) AS spam_cnt
+         FROM threads`,
+      )
+      .get() as { total: number; trash_cnt: number; spam_cnt: number };
+    const attRow = options.db
+      .prepare(`SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS bytes FROM attachments`)
+      .get() as { cnt: number; bytes: number };
+
+    const pageCount = Number(options.db.pragma('page_count', { simple: true }) ?? 0);
+    const pageSize = Number(options.db.pragma('page_size', { simple: true }) ?? 0);
+    const dbBytes = pageCount > 0 && pageSize > 0 ? pageCount * pageSize : Number(msgRow.bytes);
+    const usedBytes = dbBytes + Number(attRow.bytes ?? 0);
+    const percentUsed = Math.min(
+      100,
+      Math.round((usedBytes / LOCAL_REFERENCE_LIMIT_BYTES) * 10000) / 100,
+    );
+    const health: StorageHealthLevel =
+      percentUsed >= 85 ? 'critical' : percentUsed >= 70 ? 'warning' : 'healthy';
+
+    const payload: StorageUsageDTO = {
+      mode: 'local',
+      storageMode: 'd1_only',
+      usedBytes,
+      limitBytes: LOCAL_REFERENCE_LIMIT_BYTES,
+      percentUsed,
+      sizeSource: pageCount > 0 && pageSize > 0 ? 'sqlite_pragma' : 'estimated',
+      health,
+      breakdown: {
+        messagesBytes: Number(msgRow.bytes ?? 0),
+        rawBlobsBytes: 0,
+        attachmentBlobsBytes: Number(attRow.bytes ?? 0),
+        otherBytes: Math.max(0, dbBytes - Number(msgRow.bytes ?? 0)),
+      },
+      counts: {
+        threads: Number(threadRow.total ?? 0),
+        messages: Number(msgRow.cnt ?? 0),
+        attachments: Number(attRow.cnt ?? 0),
+        rawBlobCount: 0,
+        trashThreads: Number(threadRow.trash_cnt ?? 0),
+        spamThreads: Number(threadRow.spam_cnt ?? 0),
+        driveSyncedMessages: 0,
+        prunableRawBlobBytes: 0,
+      },
+      measuredAt: new Date().toISOString(),
+    };
+    return c.json(payload);
+  });
 
   app.route(
     '/api',

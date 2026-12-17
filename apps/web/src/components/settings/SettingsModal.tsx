@@ -4,6 +4,7 @@ import {
   Building2,
   CheckCircle2,
   Copy,
+  Database,
   DatabaseBackup,
   Download,
   ExternalLink,
@@ -27,29 +28,46 @@ import {
   type DnsCheckResult,
   type DriveSyncConfigSummaryDTO,
   type ProviderType,
+  type StorageUsageDTO,
   type SyncStatusDTO,
   type UpsertProviderInput,
 } from '@multibiz/shared';
 import { api } from '../../lib/api.js';
-import { formatRelativeTime } from '../../lib/format.js';
+import { formatBytes, formatRelativeTime } from '../../lib/format.js';
 
-type SettingsTab = 'businesses' | 'providers' | 'dns' | 'drive' | 'sync';
+export type SettingsTab = 'businesses' | 'providers' | 'dns' | 'drive' | 'sync';
 
 interface SettingsModalProps {
   open: boolean;
+  initialTab?: SettingsTab;
   onClose: () => void;
   businesses: BusinessDTO[];
   syncStatus: SyncStatusDTO | undefined;
+  storageUsage: StorageUsageDTO | undefined;
+  storageLoading?: boolean;
   appMode: 'cloud' | 'local';
   onRefreshData: () => void;
+  onRefreshStorage: () => void;
   onTriggerSync: () => void;
 }
 
 const BIZ_COLORS = ['#2563EB', '#059669', '#7C3AED', '#D97706', '#DC2626', '#0891B2'];
 
 export function SettingsModal(props: SettingsModalProps) {
-  const { open, onClose, businesses, syncStatus, appMode, onRefreshData, onTriggerSync } = props;
-  const [tab, setTab] = useState<SettingsTab>('businesses');
+  const {
+    open,
+    initialTab,
+    onClose,
+    businesses,
+    syncStatus,
+    storageUsage,
+    storageLoading,
+    appMode,
+    onRefreshData,
+    onRefreshStorage,
+    onTriggerSync,
+  } = props;
+  const [tab, setTab] = useState<SettingsTab>(initialTab ?? 'businesses');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -129,6 +147,14 @@ export function SettingsModal(props: SettingsModalProps) {
   const restoreAbortRef = useRef(false);
   const restoreLogSeqRef = useRef(0);
   const restoreLogEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (open && initialTab) {
+      setTab(initialTab);
+      setStatusMsg(null);
+      setErrorMsg(null);
+    }
+  }, [open, initialTab]);
 
   useEffect(() => {
     restoreLogEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -680,7 +706,7 @@ export function SettingsModal(props: SettingsModalProps) {
               ...(appMode === 'cloud'
                 ? ([['drive', 'Google Drive', HardDrive]] as const)
                 : ([] as const)),
-              ['sync', 'Sync & Tunnel', RefreshCw],
+              ['sync', appMode === 'cloud' ? 'Cloud & Storage' : 'Sync & Storage', Database],
             ] as const
           ).map(([id, label, Icon]) => (
             <button
@@ -1731,9 +1757,217 @@ export function SettingsModal(props: SettingsModalProps) {
             </div>
           )}
 
-          {/* TAB 5: SYNC & TUNNEL */}
+          {/* TAB 5: CLOUD / SYNC & STORAGE MONITOR */}
           {tab === 'sync' && (
             <div className="space-y-4 text-[13px]">
+              {/* Storage Usage Monitor Card */}
+              <div className="rounded-lg border border-[var(--hairline)] bg-[var(--surface-canvas)] p-4 space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Database className="h-4 w-4 text-[var(--accent)]" />
+                    <h3 className="text-[13px] font-semibold text-[var(--ink-primary)]">
+                      {appMode === 'cloud'
+                        ? 'Cloudflare D1 Storage Monitor'
+                        : 'Local SQLite Storage Monitor'}
+                    </h3>
+                    {storageUsage && (
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                          storageUsage.health === 'critical'
+                            ? 'bg-red-500/15 text-red-600 dark:text-red-400'
+                            : storageUsage.health === 'warning'
+                              ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                              : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                        }`}
+                      >
+                        {storageUsage.health === 'critical'
+                          ? 'Near Limit'
+                          : storageUsage.health === 'warning'
+                            ? 'Warning'
+                            : 'Healthy'}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onRefreshStorage}
+                    disabled={storageLoading}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${storageLoading ? 'animate-spin' : ''}`}
+                    />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+
+                {storageUsage ? (() => {
+                  const pct = Math.min(100, Math.max(0, storageUsage.percentUsed));
+                  const pctLabel =
+                    pct > 0 && pct < 0.1 ? '<0.1%' : `${pct.toFixed(pct >= 10 ? 1 : 2)}%`;
+                  const totalSafe = Math.max(1, storageUsage.usedBytes);
+                  const msgShare = (storageUsage.breakdown.messagesBytes / totalSafe) * pct;
+                  const rawShare = (storageUsage.breakdown.rawBlobsBytes / totalSafe) * pct;
+                  const attShare = (storageUsage.breakdown.attachmentBlobsBytes / totalSafe) * pct;
+                  const otherShare = Math.max(0, pct - msgShare - rawShare - attShare);
+
+                  return (
+                    <>
+                      <div className="space-y-1.5">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <div className="tabular-nums text-[14px] font-semibold text-[var(--ink-primary)]">
+                            {formatBytes(storageUsage.usedBytes)}{' '}
+                            <span className="text-[12px] font-normal text-[var(--ink-muted)]">
+                              of {formatBytes(storageUsage.limitBytes)} ({storageUsage.storageMode === 'd1_only' ? 'D1 Free Tier' : 'R2 + D1'})
+                            </span>
+                          </div>
+                          <span
+                            className={`tabular-nums text-[13px] font-semibold ${
+                              storageUsage.health === 'critical'
+                                ? 'text-red-600 dark:text-red-400'
+                                : storageUsage.health === 'warning'
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : 'text-[var(--ink-primary)]'
+                            }`}
+                          >
+                            {pctLabel} used
+                          </span>
+                        </div>
+
+                        {/* Segmented capacity progress bar */}
+                        <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-black/8 dark:bg-white/12">
+                          {storageUsage.usedBytes > 0 && (
+                            <>
+                              <div
+                                className="h-full bg-blue-500 transition-all duration-300"
+                                style={{ width: `${Math.max(msgShare > 0 ? 0.5 : 0, msgShare)}%` }}
+                                title={`Messages: ${formatBytes(storageUsage.breakdown.messagesBytes)}`}
+                              />
+                              <div
+                                className="h-full bg-indigo-500 transition-all duration-300"
+                                style={{ width: `${Math.max(rawShare > 0 ? 0.5 : 0, rawShare)}%` }}
+                                title={`Raw .eml: ${formatBytes(storageUsage.breakdown.rawBlobsBytes)}`}
+                              />
+                              <div
+                                className="h-full bg-amber-500 transition-all duration-300"
+                                style={{ width: `${Math.max(attShare > 0 ? 0.5 : 0, attShare)}%` }}
+                                title={`Attachments: ${formatBytes(storageUsage.breakdown.attachmentBlobsBytes)}`}
+                              />
+                              <div
+                                className="h-full bg-slate-400 dark:bg-slate-500 transition-all duration-300"
+                                style={{
+                                  width: `${Math.max(otherShare > 0 ? 0.5 : 0, otherShare)}%`,
+                                }}
+                                title={`Indexes & SQLite overhead: ${formatBytes(storageUsage.breakdown.otherBytes)}`}
+                              />
+                            </>
+                          )}
+                        </div>
+
+                        {/* Legend */}
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-0.5 text-[11px] text-[var(--ink-muted)]">
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="h-2 w-2 rounded-full bg-blue-500" />
+                            Messages
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="h-2 w-2 rounded-full bg-indigo-500" />
+                            Raw .eml
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="h-2 w-2 rounded-full bg-amber-500" />
+                            Attachments
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="h-2 w-2 rounded-full bg-slate-400 dark:bg-slate-500" />
+                            Indexes & Overhead
+                          </span>
+                          <span className="ml-auto text-[10px]">
+                            Source:{' '}
+                            {storageUsage.sizeSource === 'd1_meta'
+                              ? 'D1 Exact'
+                              : storageUsage.sizeSource === 'sqlite_pragma'
+                                ? 'SQLite Pages'
+                                : 'Estimated'}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* 4 Breakdown Cards */}
+                      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                        <div className="rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] p-2.5">
+                          <div className="text-[11px] text-[var(--ink-muted)]">Messages</div>
+                          <div className="mt-0.5 tabular-nums font-semibold text-[var(--ink-primary)]">
+                            {formatBytes(storageUsage.breakdown.messagesBytes)}
+                          </div>
+                          <div className="text-[11px] tabular-nums text-[var(--ink-muted)]">
+                            {storageUsage.counts.messages} msgs · {storageUsage.counts.threads} threads
+                          </div>
+                        </div>
+                        <div className="rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] p-2.5">
+                          <div className="text-[11px] text-[var(--ink-muted)]">Raw .eml Blobs</div>
+                          <div className="mt-0.5 tabular-nums font-semibold text-[var(--ink-primary)]">
+                            {formatBytes(storageUsage.breakdown.rawBlobsBytes)}
+                          </div>
+                          <div className="text-[11px] tabular-nums text-[var(--ink-muted)]">
+                            {storageUsage.counts.rawBlobCount} raw archives
+                          </div>
+                        </div>
+                        <div className="rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] p-2.5">
+                          <div className="text-[11px] text-[var(--ink-muted)]">Attachments</div>
+                          <div className="mt-0.5 tabular-nums font-semibold text-[var(--ink-primary)]">
+                            {formatBytes(storageUsage.breakdown.attachmentBlobsBytes)}
+                          </div>
+                          <div className="text-[11px] tabular-nums text-[var(--ink-muted)]">
+                            {storageUsage.counts.attachments} files
+                          </div>
+                        </div>
+                        <div className="rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] p-2.5">
+                          <div className="text-[11px] text-[var(--ink-muted)]">Index & Overhead</div>
+                          <div className="mt-0.5 tabular-nums font-semibold text-[var(--ink-primary)]">
+                            {formatBytes(storageUsage.breakdown.otherBytes)}
+                          </div>
+                          <div className="text-[11px] tabular-nums text-[var(--ink-muted)]">
+                            Trash: {storageUsage.counts.trashThreads} · Spam: {storageUsage.counts.spamThreads}
+                          </div>
+                        </div>
+                      </div>
+
+                      {appMode === 'cloud' && storageUsage.counts.driveSyncedMessages > 0 && (
+                        <div className="flex items-center justify-between rounded-md border border-emerald-500/20 bg-emerald-500/8 px-3 py-2 text-[12px] text-emerald-700 dark:text-emerald-300">
+                          <span>
+                            Google Drive backup: <strong>{storageUsage.counts.driveSyncedMessages}</strong>{' '}
+                            email(s) synced ({formatBytes(storageUsage.counts.prunableRawBlobBytes)} of raw .eml safely archived on Drive).
+                          </span>
+                        </div>
+                      )}
+
+                      {storageUsage.health !== 'healthy' && (
+                        <div
+                          className={`flex items-start gap-2 rounded-md border px-3 py-2 text-[12px] ${
+                            storageUsage.health === 'critical'
+                              ? 'border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300'
+                              : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                          }`}
+                        >
+                          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                          <span>
+                            {storageUsage.health === 'critical'
+                              ? 'D1 database is approaching the 500 MB Cloudflare Free Tier limit. Empty Trash/Spam, enable R2 storage, or prune Drive-backed raw .eml blobs soon to prevent write errors.'
+                              : 'D1 database has passed 70% of the 500 MB Free Tier limit. Consider cleaning Trash/Spam or archiving older attachments to Google Drive / R2.'}
+                          </span>
+                        </div>
+                      )}
+                    </>
+                  );
+                })() : (
+                  <div className="flex items-center gap-2 py-2 text-[12px] text-[var(--ink-muted)]">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>Measuring database storage...</span>
+                  </div>
+                )}
+              </div>
+
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                 <div className="rounded-md border border-[var(--hairline)] p-3">
                   <div className="text-[11px] text-[var(--ink-muted)]">Edge Connection</div>
