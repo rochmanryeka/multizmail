@@ -5,6 +5,7 @@ import {
   validateSafeHttpsUrl,
   type AuthResults,
   type DriveMetadataBackupResponse,
+  type DriveRestoreLogEntry,
   type DriveRestoreResponse,
   type DriveSyncBackfillResponse,
   type DriveSyncConfigSummaryDTO,
@@ -950,6 +951,7 @@ export async function restoreFromGoogleDrive(
   let messagesRestored = 0;
   let messagesSkipped = 0;
   let messagesFailed = 0;
+  const entries: DriveRestoreLogEntry[] = [];
   const errors: string[] = [];
 
   // 1. Fetch workspace metadata snapshot (for restoring businesses/identities/labels & message/thread states)
@@ -1105,6 +1107,7 @@ export async function restoreFromGoogleDrive(
   );
 
   const archiveItems = listRes.items ?? [];
+  const totalFiles = listRes.total ?? offset + archiveItems.length + (listRes.remaining ?? 0);
   const remainingFiles = listRes.remaining ?? 0;
 
   // 3. Process each archived email idempotently
@@ -1154,6 +1157,14 @@ export async function restoreFromGoogleDrive(
         .first<{ id: string }>();
       if (dupById) {
         messagesSkipped += 1;
+        entries.push({
+          prefix: item.prefix,
+          domain: domain || business.domain,
+          direction,
+          subject: meta.subject || item.prefix,
+          status: 'skipped',
+          detail: 'Already exists in database (matched by message ID)',
+        });
         await env.DB.prepare(
           `INSERT OR IGNORE INTO drive_sync_log (message_id, status, synced_at)
            VALUES (?, 'synced', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
@@ -1171,6 +1182,14 @@ export async function restoreFromGoogleDrive(
           .first<{ id: string }>();
         if (dupByRfc) {
           messagesSkipped += 1;
+          entries.push({
+            prefix: item.prefix,
+            domain: domain || business.domain,
+            direction,
+            subject: meta.subject || item.prefix,
+            status: 'skipped',
+            detail: 'Already exists in database (matched by RFC Message-ID)',
+          });
           await env.DB.prepare(
             `INSERT OR IGNORE INTO drive_sync_log (message_id, status, synced_at)
              VALUES (?, 'synced', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
@@ -1462,23 +1481,44 @@ export async function restoreFromGoogleDrive(
 
       await recalculateThreadStatsD1(env.DB, threadId);
       messagesRestored += 1;
+      entries.push({
+        prefix: item.prefix,
+        domain: business.domain,
+        direction,
+        subject,
+        status: 'restored',
+        detail:
+          savedAtts.length > 0
+            ? `Restored with ${savedAtts.length} attachment(s)`
+            : 'Restored cleanly',
+      });
     } catch (err) {
       messagesFailed += 1;
-      const msg = err instanceof Error ? err.message : 'Restore error';
-      if (errors.length < 5) errors.push(msg.slice(0, 200));
+      const msg = (err instanceof Error ? err.message : 'Restore error').slice(0, 200);
+      if (errors.length < 5) errors.push(msg);
+      entries.push({
+        prefix: item.prefix,
+        domain: item.domain,
+        direction: item.direction,
+        status: 'failed',
+        detail: msg,
+      });
     }
   }
 
   return {
+    metadataFound: Boolean(snapshot),
     businessesRestored,
     identitiesRestored,
     labelsRestored,
+    totalFiles,
     messagesScanned,
     messagesRestored,
     messagesSkipped,
     messagesFailed,
     remainingFiles,
     nextOffset: remainingFiles > 0 ? offset + archiveItems.length : null,
+    entries,
     errors,
   };
 }

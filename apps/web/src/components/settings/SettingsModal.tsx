@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
@@ -10,9 +10,12 @@ import {
   Globe,
   HardDrive,
   KeyRound,
+  Loader2,
   Plus,
   RefreshCw,
   Send,
+  Square,
+  Terminal,
   Trash2,
   X,
   XCircle,
@@ -98,6 +101,38 @@ export function SettingsModal(props: SettingsModalProps) {
   const [driveSyncInbound, setDriveSyncInbound] = useState(true);
   const [driveSyncOutbound, setDriveSyncOutbound] = useState(true);
   const [driveBusy, setDriveBusy] = useState(false);
+  const [driveAction, setDriveAction] = useState<
+    null | 'save' | 'test' | 'backfill' | 'metadata' | 'restore'
+  >(null);
+  const [restoreChunkSize, setRestoreChunkSize] = useState<number>(3);
+  const [restoreProgress, setRestoreProgress] = useState<{
+    running: boolean;
+    stopped: boolean;
+    chunk: number;
+    processed: number;
+    total: number;
+    restored: number;
+    skipped: number;
+    failed: number;
+    businesses: number;
+    identities: number;
+    labels: number;
+  } | null>(null);
+  const [restoreLogs, setRestoreLogs] = useState<
+    Array<{
+      id: number;
+      time: string;
+      level: 'info' | 'chunk' | 'ok' | 'skip' | 'warn' | 'err';
+      text: string;
+    }>
+  >([]);
+  const restoreAbortRef = useRef(false);
+  const restoreLogSeqRef = useRef(0);
+  const restoreLogEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    restoreLogEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [restoreLogs]);
 
   useEffect(() => {
     if (!open || appMode !== 'cloud' || tab !== 'drive') return;
@@ -290,6 +325,7 @@ export function SettingsModal(props: SettingsModalProps) {
   const handleSaveDriveSync = async (e: React.FormEvent) => {
     e.preventDefault();
     setDriveBusy(true);
+    setDriveAction('save');
     try {
       const updated = await api.saveDriveSync({
         enabled: driveEnabled,
@@ -306,11 +342,13 @@ export function SettingsModal(props: SettingsModalProps) {
       showError(err);
     } finally {
       setDriveBusy(false);
+      setDriveAction(null);
     }
   };
 
   const handleTestDriveSync = async () => {
     setDriveBusy(true);
+    setDriveAction('test');
     try {
       const res = await api.testDriveSync();
       const fresh = await api.getDriveSync();
@@ -322,11 +360,13 @@ export function SettingsModal(props: SettingsModalProps) {
       showError(err);
     } finally {
       setDriveBusy(false);
+      setDriveAction(null);
     }
   };
 
   const handleBackfillDriveSync = async () => {
     setDriveBusy(true);
+    setDriveAction('backfill');
     try {
       const res = await api.backfillDriveSync(10);
       const fresh = await api.getDriveSync();
@@ -345,11 +385,13 @@ export function SettingsModal(props: SettingsModalProps) {
       showError(err);
     } finally {
       setDriveBusy(false);
+      setDriveAction(null);
     }
   };
 
   const handleBackupDriveMetadata = async () => {
     setDriveBusy(true);
+    setDriveAction('metadata');
     try {
       const res = await api.backupDriveMetadata();
       const fresh = await api.getDriveSync();
@@ -361,20 +403,63 @@ export function SettingsModal(props: SettingsModalProps) {
       showError(err);
     } finally {
       setDriveBusy(false);
+      setDriveAction(null);
     }
+  };
+
+  const appendRestoreLog = (
+    level: 'info' | 'chunk' | 'ok' | 'skip' | 'warn' | 'err',
+    text: string,
+  ) => {
+    const now = new Date();
+    const time = now.toTimeString().slice(0, 8);
+    restoreLogSeqRef.current += 1;
+    const entry = { id: restoreLogSeqRef.current, time, level, text };
+    setRestoreLogs((prev) => [...prev.slice(-249), entry]);
+  };
+
+  const handleStopRestore = () => {
+    restoreAbortRef.current = true;
+    appendRestoreLog('warn', 'Stop requested — finishing current chunk safely before halting...');
   };
 
   const handleRestoreFromDrive = async () => {
     if (
       !window.confirm(
-        'Restore missing emails, attachments, businesses, labels, and folder/star states from Google Drive? Existing emails will NOT be duplicated or deleted.',
+        `Restore missing emails, attachments, businesses, labels, and folder/star states from Google Drive in safe chunks (${restoreChunkSize} emails/chunk)? Existing emails will NOT be duplicated or deleted.`,
       )
     ) {
       return;
     }
+
+    restoreAbortRef.current = false;
     setDriveBusy(true);
+    setDriveAction('restore');
     setErrorMsg(null);
+    setStatusMsg(null);
+    setRestoreLogs([]);
+    setRestoreProgress({
+      running: true,
+      stopped: false,
+      chunk: 0,
+      processed: 0,
+      total: 0,
+      restored: 0,
+      skipped: 0,
+      failed: 0,
+      businesses: 0,
+      identities: 0,
+      labels: 0,
+    });
+
+    appendRestoreLog(
+      'info',
+      `Starting Google Drive chunked restore (${restoreChunkSize} emails/chunk, idempotent merge mode)...`,
+    );
+
     let offset: number | null = 0;
+    let totalFiles = 0;
+    let processed = 0;
     let totalBiz = 0;
     let totalIds = 0;
     let totalLabels = 0;
@@ -382,42 +467,161 @@ export function SettingsModal(props: SettingsModalProps) {
     let totalSkipped = 0;
     let totalFailed = 0;
     let firstError = '';
+    let chunkNum = 0;
+    let wasStopped = false;
+
     try {
-      let guard = 0;
-      while (offset !== null && guard < 100) {
-        guard += 1;
-        setStatusMsg(
-          `Restoring from Google Drive... (batch ${guard}, restored ${totalRestored}, skipped ${totalSkipped})`,
+      while (offset !== null && chunkNum < 2000) {
+        if (restoreAbortRef.current) {
+          wasStopped = true;
+          break;
+        }
+
+        chunkNum += 1;
+        const chunkStart = offset + 1;
+        const chunkEnd = totalFiles > 0 ? Math.min(totalFiles, offset + restoreChunkSize) : offset + restoreChunkSize;
+        appendRestoreLog(
+          'chunk',
+          totalFiles > 0
+            ? `Chunk #${chunkNum}: fetching emails ${chunkStart}–${chunkEnd} of ${totalFiles}...`
+            : `Chunk #${chunkNum}: scanning Google Drive archive & loading workspace metadata...`,
         );
-        const batch = await api.restoreFromDrive(offset, 5);
+
+        // Retry transient Apps Script / network hiccups up to 2 times per chunk
+        let batch = null;
+        let lastChunkErr: unknown = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            batch = await api.restoreFromDrive(offset, restoreChunkSize);
+            break;
+          } catch (err) {
+            lastChunkErr = err;
+            const msg = err instanceof Error ? err.message : 'Chunk request failed';
+            if (attempt < 3 && !restoreAbortRef.current) {
+              appendRestoreLog(
+                'warn',
+                `Chunk #${chunkNum} attempt ${attempt} failed (${msg}). Retrying in 1.5s...`,
+              );
+              await new Promise((r) => window.setTimeout(r, 1500));
+            }
+          }
+        }
+
+        if (!batch) {
+          throw lastChunkErr instanceof Error
+            ? lastChunkErr
+            : new Error(`Chunk #${chunkNum} failed after 3 attempts`);
+        }
+
+        if (chunkNum === 1) {
+          totalFiles = batch.totalFiles;
+          if (batch.metadataFound) {
+            appendRestoreLog(
+              'info',
+              `Workspace metadata loaded: +${batch.businessesRestored} business(es), +${batch.identitiesRestored} identity(ies), +${batch.labelsRestored} label(s).`,
+            );
+          } else {
+            appendRestoreLog(
+              'info',
+              'No _backup/workspace-meta.json found; restoring emails & attachments directly from Drive folders.',
+            );
+          }
+          appendRestoreLog('info', `Discovered ${totalFiles} archived email(s) in Google Drive.`);
+        }
+
         totalBiz += batch.businessesRestored;
         totalIds += batch.identitiesRestored;
         totalLabels += batch.labelsRestored;
         totalRestored += batch.messagesRestored;
         totalSkipped += batch.messagesSkipped;
         totalFailed += batch.messagesFailed;
+        processed += batch.messagesScanned;
         if (!firstError && batch.errors[0]) firstError = batch.errors[0];
+
+        for (const item of batch.entries ?? []) {
+          const label = `${item.domain} (${item.direction}) · ${item.subject || item.prefix}`;
+          if (item.status === 'restored') {
+            appendRestoreLog('ok', `Restored: ${label} — ${item.detail}`);
+          } else if (item.status === 'skipped') {
+            appendRestoreLog('skip', `Skipped: ${label}`);
+          } else {
+            appendRestoreLog('err', `Failed: ${label} — ${item.detail}`);
+          }
+        }
+
+        setRestoreProgress({
+          running: true,
+          stopped: false,
+          chunk: chunkNum,
+          processed,
+          total: totalFiles,
+          restored: totalRestored,
+          skipped: totalSkipped,
+          failed: totalFailed,
+          businesses: totalBiz,
+          identities: totalIds,
+          labels: totalLabels,
+        });
+
         offset = batch.nextOffset;
+        if (offset !== null && !restoreAbortRef.current) {
+          // Brief breather between chunks to keep Google Apps Script rate limits happy
+          await new Promise((r) => window.setTimeout(r, 250));
+        }
       }
 
       const fresh = await api.getDriveSync();
       setDriveSummary(fresh);
       onRefreshData();
 
-      if (totalFailed > 0 && firstError) {
+      setRestoreProgress({
+        running: false,
+        stopped: wasStopped,
+        chunk: chunkNum,
+        processed,
+        total: totalFiles,
+        restored: totalRestored,
+        skipped: totalSkipped,
+        failed: totalFailed,
+        businesses: totalBiz,
+        identities: totalIds,
+        labels: totalLabels,
+      });
+
+      if (wasStopped) {
+        appendRestoreLog(
+          'warn',
+          `Restore paused at ${processed}/${totalFiles}. Safe to run Restore again later (already-restored emails will be skipped).`,
+        );
+        showStatus(
+          `Restore stopped after ${processed}/${totalFiles} email(s): ${totalRestored} restored, ${totalSkipped} skipped.`,
+        );
+      } else if (totalFailed > 0 && firstError) {
+        appendRestoreLog(
+          'warn',
+          `Completed with warnings: ${totalRestored} restored, ${totalSkipped} skipped, ${totalFailed} failed.`,
+        );
         setErrorMsg(
           `Restored ${totalRestored} email(s), skipped ${totalSkipped} existing, failed ${totalFailed}: ${firstError}`,
         );
         setStatusMsg(null);
       } else {
+        appendRestoreLog(
+          'ok',
+          `All done! ${totalRestored} email(s) restored, ${totalSkipped} already existed (skipped), ${totalBiz} business(es), ${totalIds} identity(ies), ${totalLabels} label(s).`,
+        );
         showStatus(
           `Restore complete! Restored ${totalRestored} email(s), ${totalBiz} business(es), ${totalIds} identity(ies), ${totalLabels} label(s); skipped ${totalSkipped} already-existing email(s).`,
         );
       }
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Restore failed';
+      appendRestoreLog('err', `Restore aborted: ${msg}`);
+      setRestoreProgress((prev) => (prev ? { ...prev, running: false } : null));
       showError(err);
     } finally {
       setDriveBusy(false);
+      setDriveAction(null);
     }
   };
 
@@ -1277,17 +1481,19 @@ export function SettingsModal(props: SettingsModalProps) {
                   <button
                     type="submit"
                     disabled={driveBusy}
-                    className="rounded-md bg-[var(--accent)] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
                   >
-                    Save Drive Sync
+                    {driveAction === 'save' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>Save Drive Sync</span>
                   </button>
                   <button
                     type="button"
                     disabled={driveBusy || !driveSummary?.configured}
                     onClick={() => void handleTestDriveSync()}
-                    className="rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-elevated)] disabled:opacity-50 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-elevated)] disabled:opacity-50 cursor-pointer"
                   >
-                    Test Connection
+                    {driveAction === 'test' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>Test Connection</span>
                   </button>
                   <button
                     type="button"
@@ -1295,8 +1501,10 @@ export function SettingsModal(props: SettingsModalProps) {
                     onClick={() => void handleBackfillDriveSync()}
                     className="inline-flex items-center gap-1.5 rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-elevated)] disabled:opacity-50 cursor-pointer"
                   >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    <span>Sync Pending Now</span>
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${driveAction === 'backfill' ? 'animate-spin' : ''}`}
+                    />
+                    <span>{driveAction === 'backfill' ? 'Syncing...' : 'Sync Pending Now'}</span>
                   </button>
                   <button
                     type="button"
@@ -1305,19 +1513,45 @@ export function SettingsModal(props: SettingsModalProps) {
                     className="inline-flex items-center gap-1.5 rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-elevated)] disabled:opacity-50 cursor-pointer"
                     title="Backup businesses, identities, labels, and folder/star/read states (no secrets)"
                   >
-                    <DatabaseBackup className="h-3.5 w-3.5" />
-                    <span>Backup Metadata</span>
+                    {driveAction === 'metadata' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <DatabaseBackup className="h-3.5 w-3.5" />
+                    )}
+                    <span>{driveAction === 'metadata' ? 'Backing up...' : 'Backup Metadata'}</span>
                   </button>
-                  <button
-                    type="button"
-                    disabled={driveBusy || !driveSummary?.configured}
-                    onClick={() => void handleRestoreFromDrive()}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--accent)]/40 bg-[var(--accent)]/10 px-3 py-1.5 text-[12px] font-medium text-[var(--accent)] hover:bg-[var(--accent)]/15 disabled:opacity-50 cursor-pointer"
-                    title="Safely merge missing emails, attachments, and metadata from Google Drive without duplicating existing data"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    <span>Restore from Drive</span>
-                  </button>
+
+                  <div className="inline-flex items-center gap-1.5">
+                    <select
+                      aria-label="Restore chunk size"
+                      value={restoreChunkSize}
+                      disabled={driveBusy}
+                      onChange={(e) => setRestoreChunkSize(Number(e.target.value))}
+                      className="h-8 rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-2 text-[11px] text-[var(--ink-secondary)] outline-none"
+                      title="Emails per chunk (smaller chunks are safer for large attachments)"
+                    >
+                      <option value={3}>3 / chunk</option>
+                      <option value={5}>5 / chunk</option>
+                      <option value={10}>10 / chunk</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={driveBusy || !driveSummary?.configured}
+                      onClick={() => void handleRestoreFromDrive()}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[var(--accent)]/40 bg-[var(--accent)]/10 px-3 py-1.5 text-[12px] font-medium text-[var(--accent)] hover:bg-[var(--accent)]/15 disabled:opacity-50 cursor-pointer"
+                      title="Safely merge missing emails, attachments, and metadata from Google Drive in chunks without duplicating existing data"
+                    >
+                      {driveAction === 'restore' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
+                      <span>
+                        {driveAction === 'restore' ? 'Restoring...' : 'Restore from Drive'}
+                      </span>
+                    </button>
+                  </div>
+
                   {driveSummary?.configured && (
                     <button
                       type="button"
@@ -1330,6 +1564,136 @@ export function SettingsModal(props: SettingsModalProps) {
                   )}
                 </div>
               </form>
+
+              {/* Live Chunked Restore Progress Bar & Activity Log */}
+              {(restoreProgress || restoreLogs.length > 0) && (
+                <div className="overflow-hidden rounded-lg border border-[var(--hairline)] bg-[var(--surface-sidebar)]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--hairline)] px-3.5 py-2.5">
+                    <div className="flex items-center gap-2 text-[12px] font-semibold text-[var(--ink-primary)]">
+                      {restoreProgress?.running ? (
+                        <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+                      ) : (
+                        <Terminal className="h-4 w-4 text-[var(--ink-muted)]" />
+                      )}
+                      <span>
+                        {restoreProgress?.running
+                          ? `Restoring from Google Drive — Chunk #${restoreProgress.chunk}`
+                          : restoreProgress?.stopped
+                            ? 'Restore Paused'
+                            : 'Restore Activity Log'}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {restoreProgress && restoreProgress.total > 0 && (
+                        <span className="tabular-nums text-[11px] font-medium text-[var(--ink-secondary)]">
+                          {restoreProgress.processed} / {restoreProgress.total} (
+                          {Math.min(
+                            100,
+                            Math.round((restoreProgress.processed / restoreProgress.total) * 100),
+                          )}
+                          %)
+                        </span>
+                      )}
+                      {restoreProgress?.running ? (
+                        <button
+                          type="button"
+                          onClick={handleStopRestore}
+                          className="inline-flex items-center gap-1 rounded border border-red-500/30 bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-600 hover:bg-red-500/15 dark:text-red-400 cursor-pointer"
+                        >
+                          <Square className="h-2.5 w-2.5 fill-current" />
+                          <span>Stop</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRestoreProgress(null);
+                            setRestoreLogs([]);
+                          }}
+                          className="text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {restoreProgress && (
+                    <div className="space-y-2 border-b border-[var(--hairline)] px-3.5 py-2.5">
+                      <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--surface-elevated)]">
+                        <div
+                          className={`h-full rounded-full transition-[width] duration-300 ${
+                            restoreProgress.running
+                              ? 'bg-[var(--accent)]'
+                              : restoreProgress.failed > 0
+                                ? 'bg-amber-500'
+                                : 'bg-emerald-500'
+                          }`}
+                          style={{
+                            width:
+                              restoreProgress.total > 0
+                                ? `${Math.min(100, Math.round((restoreProgress.processed / restoreProgress.total) * 100))}%`
+                                : restoreProgress.running
+                                  ? '18%'
+                                  : '100%',
+                          }}
+                        />
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] tabular-nums">
+                        <span className="text-emerald-600 dark:text-emerald-400">
+                          Restored: <strong>{restoreProgress.restored}</strong>
+                        </span>
+                        <span className="text-[var(--ink-muted)]">
+                          Skipped: <strong>{restoreProgress.skipped}</strong>
+                        </span>
+                        <span
+                          className={
+                            restoreProgress.failed > 0
+                              ? 'text-red-600 dark:text-red-400'
+                              : 'text-[var(--ink-muted)]'
+                          }
+                        >
+                          Failed: <strong>{restoreProgress.failed}</strong>
+                        </span>
+                        <span className="text-[var(--ink-secondary)]">
+                          Metadata: +{restoreProgress.businesses} biz · +{restoreProgress.identities}{' '}
+                          id · +{restoreProgress.labels} label
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="max-h-56 overflow-y-auto bg-[var(--surface-canvas)] px-3.5 py-2 font-mono text-[11px] leading-relaxed">
+                    {restoreLogs.map((log) => {
+                      const badgeCls =
+                        log.level === 'ok'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : log.level === 'err'
+                            ? 'text-red-600 dark:text-red-400'
+                            : log.level === 'warn'
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : log.level === 'chunk'
+                                ? 'text-[var(--accent)]'
+                                : 'text-[var(--ink-muted)]';
+                      return (
+                        <div key={log.id} className="flex items-start gap-2 py-0.5">
+                          <span className="shrink-0 tabular-nums text-[var(--ink-muted)]">
+                            {log.time}
+                          </span>
+                          <span className={`w-11 shrink-0 font-semibold uppercase ${badgeCls}`}>
+                            [{log.level}]
+                          </span>
+                          <span className="min-w-0 break-words text-[var(--ink-primary)]">
+                            {log.text}
+                          </span>
+                        </div>
+                      );
+                    })}
+                    <div ref={restoreLogEndRef} />
+                  </div>
+                </div>
+              )}
 
               <div className="rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] p-3.5 text-[12px] text-[var(--ink-secondary)] space-y-1.5">
                 <div className="font-semibold text-[var(--ink-primary)]">

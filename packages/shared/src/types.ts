@@ -308,15 +308,27 @@ export interface DriveMetadataBackupResponse {
   backedUpAt: string;
 }
 
+export interface DriveRestoreLogEntry {
+  prefix: string;
+  domain: string;
+  direction: 'inbound' | 'outbound';
+  subject?: string;
+  status: 'restored' | 'skipped' | 'failed';
+  detail: string;
+}
+
 export interface DriveRestoreResponse {
+  metadataFound: boolean;
   businessesRestored: number;
   identitiesRestored: number;
   labelsRestored: number;
+  totalFiles: number;
   messagesScanned: number;
   messagesRestored: number;
   messagesSkipped: number;
   messagesFailed: number;
   remainingFiles: number;
   nextOffset: number | null;
+  entries: DriveRestoreLogEntry[];
   errors: string[];
 }
