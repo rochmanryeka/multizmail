@@ -78,6 +78,7 @@ export function RecipientField(props: RecipientFieldProps) {
   const [isFocused, setIsFocused] = useState(false);
   const [suggestions, setSuggestions] = useState<ContactDTO[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [invalidHint, setInvalidHint] = useState<string | null>(null);
 
   // Fetch contact suggestions ONLY while the input is focused and the user has typed text
   useEffect(() => {
@@ -144,14 +145,19 @@ export function RecipientField(props: RecipientFieldProps) {
 
   const commitDraftText = (raw: string): boolean => {
     const trimmed = raw.trim();
-    if (!trimmed) return false;
+    if (!trimmed) {
+      setInvalidHint(null);
+      return false;
+    }
     const parsed = extractEmailAddresses(trimmed);
     if (parsed.length > 0) {
       addRecipients(parsed);
       onDraftTextChange('');
       setSuggestions([]);
+      setInvalidHint(null);
       return true;
     }
+    setInvalidHint(`"${trimmed}" is not a valid email address`);
     return false;
   };
 
@@ -164,6 +170,7 @@ export function RecipientField(props: RecipientFieldProps) {
     onDraftTextChange('');
     setSuggestions([]);
     setActiveIndex(0);
+    setInvalidHint(null);
     inputRef.current?.focus();
   };
 
@@ -284,6 +291,7 @@ export function RecipientField(props: RecipientFieldProps) {
           }}
           onChange={(e) => {
             const val = e.target.value;
+            setInvalidHint(null);
             if (val.endsWith(',') || val.endsWith(';')) {
               const committed = commitDraftText(val.slice(0, -1));
               if (!committed) onDraftTextChange(val);
@@ -304,6 +312,12 @@ export function RecipientField(props: RecipientFieldProps) {
           className="flex shrink-0 items-center gap-2 select-none"
         >
           {rightSlot}
+        </div>
+      )}
+
+      {invalidHint && (
+        <div className="pointer-events-none absolute -bottom-5 left-14 z-30 rounded bg-red-600 px-2 py-0.5 text-[10px] font-medium text-white shadow">
+          {invalidHint}
         </div>
       )}
 

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
-import { ShieldAlert } from 'lucide-react';
+import { Maximize2, Minimize2, Moon, ShieldAlert, Sun } from 'lucide-react';
 import type { AttachmentDTO } from '@multibiz/shared';
 
 interface SandboxedEmailFrameProps {
@@ -233,13 +233,17 @@ export function SandboxedEmailFrame({
   const [allowRemote, setAllowRemote] = useState(false);
   const [cidDataUrls, setCidDataUrls] = useState<Record<string, string>>({});
   const [frameHeight, setFrameHeight] = useState(240);
+  const [expandedHeight, setExpandedHeight] = useState(false);
+  const [paperMode, setPaperMode] = useState<'auto' | 'light' | 'dark'>('auto');
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
   const hasHtml = html.trim().length > 0;
 
-  // Reset remote-image consent whenever message HTML changes
+  // Reset remote-image consent & display overrides whenever message HTML changes
   useEffect(() => {
     setAllowRemote(false);
+    setExpandedHeight(false);
+    setPaperMode('auto');
   }, [html]);
 
   // Resolve inline cid: raster images via authenticated parent fetch into data: URLs so they
@@ -293,11 +297,14 @@ export function SandboxedEmailFrame({
     return sanitizeEmailHtml(html, attachments, allowRemote, cidDataUrls);
   }, [hasHtml, html, attachments, allowRemote, cidDataUrls]);
 
+  const hasInlineColors = useMemo(
+    () => /color\s*:/i.test(safeHtml) || /bgcolor\s*=/i.test(safeHtml),
+    [safeHtml],
+  );
+  const useLightPaper =
+    paperMode === 'light' ? true : paperMode === 'dark' ? false : !darkMode || hasInlineColors;
+
   const srcDoc = useMemo(() => {
-    // Rich HTML emails (e.g. SendGrid/newsletters) frequently hardcode dark inline text colors
-    // without an explicit background; using a clean white email canvas preserves readability.
-    const hasInlineColors = /color\s*:/i.test(safeHtml) || /bgcolor\s*=/i.test(safeHtml);
-    const useLightPaper = !darkMode || hasInlineColors;
     const bg = useLightPaper ? '#ffffff' : '#18181b';
     const fg = useLightPaper ? '#111827' : '#e4e4e7';
     const linkColor = useLightPaper ? '#2563eb' : '#60a5fa';
@@ -335,7 +342,7 @@ export function SandboxedEmailFrame({
 </head>
 <body>${safeHtml}</body>
 </html>`;
-  }, [safeHtml, darkMode, allowRemote]);
+  }, [safeHtml, darkMode, allowRemote, useLightPaper]);
 
   useEffect(() => {
     setFrameHeight(estimateFrameHeight(safeHtml, text));
@@ -348,6 +355,9 @@ export function SandboxedEmailFrame({
       </pre>
     );
   }
+
+  const effectiveHeight = expandedHeight ? Math.max(frameHeight + 600, 1400) : frameHeight;
+  const showControls = darkMode || frameHeight >= 460;
 
   return (
     <div className="space-y-2">
@@ -369,13 +379,44 @@ export function SandboxedEmailFrame({
         </div>
       )}
 
+      {showControls && (
+        <div className="flex items-center justify-end gap-1.5">
+          {darkMode && (
+            <button
+              type="button"
+              onClick={() => setPaperMode(useLightPaper ? 'dark' : 'light')}
+              className="inline-flex items-center gap-1 rounded-full border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-2.5 py-0.5 text-[11px] text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-primary)] cursor-pointer"
+              title={useLightPaper ? 'View message on dark background' : 'View message on light paper'}
+            >
+              {useLightPaper ? <Moon className="h-3 w-3" /> : <Sun className="h-3 w-3" />}
+              <span>{useLightPaper ? 'Dark canvas' : 'Light canvas'}</span>
+            </button>
+          )}
+          {frameHeight >= 460 && (
+            <button
+              type="button"
+              onClick={() => setExpandedHeight((v) => !v)}
+              className="inline-flex items-center gap-1 rounded-full border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-2.5 py-0.5 text-[11px] text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-primary)] cursor-pointer"
+              title={expandedHeight ? 'Restore compact height' : 'Expand message height'}
+            >
+              {expandedHeight ? (
+                <Minimize2 className="h-3 w-3" />
+              ) : (
+                <Maximize2 className="h-3 w-3" />
+              )}
+              <span>{expandedHeight ? 'Compact height' : 'Expand height'}</span>
+            </button>
+          )}
+        </div>
+      )}
+
       <iframe
         ref={iframeRef}
         title="Email message content"
         srcDoc={srcDoc}
         sandbox="allow-popups allow-popups-to-escape-sandbox"
-        style={{ height: `${frameHeight}px` }}
-        className="w-full rounded border-0 bg-transparent"
+        style={{ height: `${effectiveHeight}px` }}
+        className="w-full rounded border-0 bg-transparent transition-[height] duration-150"
       />
     </div>
   );
