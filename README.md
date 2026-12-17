@@ -18,7 +18,7 @@
 
 Built as a TypeScript monorepo supporting two deployment architectures:
 
-1. **Full-Cloud Serverless (`apps/cloud-worker`)** — Deploy the React UI, REST API, SQLite D1 database (5 GB free, no credit card required), and 24/7 Cloudflare Email Routing inbound handler as a **single Cloudflare Worker** accessible from anywhere on your custom domain (e.g., `https://mail.yourdomain.com`).
+1. **Full-Cloud Serverless (`apps/cloud-worker`)** — Deploy the React UI, REST API, SQLite D1 database (500 MB per DB / 5 GB account free, no credit card required), and 24/7 Cloudflare Email Routing inbound handler as a **single Cloudflare Worker** accessible from anywhere on your custom domain (e.g., `https://mail.yourdomain.com`).
 2. **Local-First Hybrid (`apps/edge-worker` + `apps/server`)** — Buffer inbound mail 24/7 on Cloudflare's free edge queue and sync raw `.eml` archives + SQLite FTS5 locally onto your own machine or home server.
 
 ---
@@ -30,6 +30,8 @@ Built as a TypeScript monorepo supporting two deployment architectures:
 - **24/7 Catch-All Inbound via Cloudflare Email Routing:** Receive email for any alias (`sales@`, `support@`, `billing@`, etc.) across all your Cloudflare-managed domains, parsed via `postal-mime` with RFC 5322 threading (`In-Reply-To`, `References`, and subject fallback) and automatic un-archive on new replies.
 - **Pluggable Outbound Relay APIs:** Bring your own free-tier transactional email relay per business — built-in support for **Brevo API**, **SMTP2GO API**, **Resend API**, **Custom HTTP Relay API** (configurable endpoint, auth header, and payload format), plus **SMTP** in local mode.
 - **Live DNS & Deliverability Checker:** Built-in Cloudflare DNS-over-HTTPS (DoH) checker scoring **MX**, **SPF**, **DKIM**, and **DMARC** (0–100) right inside Settings.
+- **Google Drive Archive Sync, Metadata Backup & Chunked Restore (100% Free):** Automatically archive inbound and outbound emails (`.eml` + `.json`) to your personal Google Drive via an HMAC-SHA256-signed Google Apps Script bridge that never expires. Includes one-click workspace metadata backup (businesses, identities, labels, folder/star states) and an **idempotent chunked restore** with configurable chunk size (`3 / 5 / 10` per request), live progress bar, automatic retry, safe Stop control, and real-time activity logs.
+- **Real-Time Cloudflare D1 Storage Monitor:** Simple percentage progress bar in the email sidebar (below Labels) with automatic color alerts (`<70%`, `70–84%`, `≥85%`) and a detailed segmented breakdown in **Settings → Cloud & Storage** (Messages, Raw `.eml` Blobs, Attachments, Indexes & Overhead, plus Google Drive backup coverage against the 500 MB D1 Free Tier limit).
 - **Full-Text Search & Gmail Operators:** SQLite FTS5 search supporting `from:`, `to:`, `biz:`, `in:`, `has:attachment`, `is:unread`, and `is:starred`.
 - **5-Second Undo-Send & Auto-Saved Drafts:** Cancel accidental sends before dispatch, with multi-file attachment uploads and `Ctrl+Enter` send shortcut.
 
@@ -44,8 +46,9 @@ flowchart LR
   Sender["External Senders"] --> CFEmail["Cloudflare Email Routing<br/>(Catch-All Multi-Domain)"]
   CFEmail --> Worker["MultiZmail Cloud Worker<br/>(Hono API + Email Handler + SPA Assets)"]
   Browser["Browser (Desktop / Mobile)<br/>https://mail.yourdomain.com"] <--> Worker
-  Worker <--> D1["Cloudflare D1 (5 GB Free)<br/>Threads, Messages, FTS5, Chunked Blobs"]
+  Worker <--> D1["Cloudflare D1 (500 MB / DB Free)<br/>Threads, Messages, FTS5, Chunked Blobs"]
   Worker -. Optional .-> R2["Cloudflare R2 (10 GB Free)<br/>Large Attachments up to 25 MB"]
+  Worker -. Optional Sync & Restore .-> GDrive["Google Drive (15 GB Free)<br/>HMAC-Signed Apps Script Bridge"]
   Worker --> Relay["Per-Business Outbound API<br/>(Brevo / SMTP2GO / Resend / Custom HTTP)"]
   Relay --> Recipient["External Recipients"]
 ```
@@ -58,12 +61,12 @@ MultiZmail is hardened for public internet deployment out of the box:
 
 | Layer | Protection |
 | :--- | :--- |
-| **Credential Vault** | Outbound relay API keys and SMTP credentials are encrypted at rest with **AES-256-GCM** (random 12-byte IV, 128-bit auth tag) using `APP_MASTER_KEY` stored exclusively in Cloudflare Secrets. |
+| **Credential Vault** | Outbound relay API keys, SMTP credentials, and Google Drive bridge secrets are encrypted at rest with **AES-256-GCM** (random 12-byte IV, 128-bit auth tag) using `APP_MASTER_KEY` stored exclusively in Cloudflare Secrets. |
 | **Authentication** | `HttpOnly`, `Secure`, `SameSite=Lax` HMAC-SHA256 session cookies using a domain-separated signing key, backed by **D1 server-side session revocation** on Sign Out. |
 | **Brute-Force Protection** | IP-based login rate limiting in D1 (HMAC-hashed IPs; 5 failed attempts trigger a 15-minute `429` lockout with `Retry-After`). |
 | **CSRF Defense** | Strict `Origin` and `Sec-Fetch-Site` verification on all state-mutating API requests (`POST`, `PUT`, `PATCH`, `DELETE`). |
 | **Email XSS & Privacy Isolation** | Inbound HTML is sanitized with **DOMPurify** and rendered inside `<iframe sandbox="allow-popups allow-popups-to-escape-sandbox">` (no scripts, no same-origin) with `default-src 'none'` CSP and **remote tracking images blocked by default**. Forwarded HTML and signatures are sanitized before entering the composer. |
-| **SSRF & Attachment Safety** | Custom HTTP relays strictly enforce `https://`, reject private/loopback/metadata IP ranges, validate header names, and disable redirects. Non-image downloads force `application/octet-stream` with `Content-Security-Policy: sandbox`. |
+| **SSRF & Attachment Safety** | Custom HTTP relays strictly enforce `https://`, reject private/loopback/metadata IP ranges, validate header names, and reject `3xx` redirects (`redirect: 'manual'`). Google Drive bridge requests are signed with HMAC-SHA256 + timestamp anti-replay and only follow allowlisted `script.googleusercontent.com` redirects. Non-image downloads force `application/octet-stream` with `Content-Security-Policy: sandbox`. |
 | **HTTP Security Headers** | Enforced on both SPA HTML and API routes: `Content-Security-Policy`, `Strict-Transport-Security`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Permissions-Policy`. |
 
 ---
@@ -161,13 +164,36 @@ Use the built-in **Settings → DNS & Deliverability** tab to verify a **100/100
 
 ---
 
+## Google Drive Archive Sync & Restore (Optional — 100% Free)
+
+Back up every inbound and outbound email plus workspace metadata to your Google Drive (15 GB free) without OAuth token expiry or Google Cloud billing:
+
+1. Open [script.google.com](https://script.google.com) in your Google account, create a new project, and paste [`scripts/google-drive-bridge.gs`](scripts/google-drive-bridge.gs).
+2. In MultiZmail, open **Settings → Google Drive**, click **Generate** to create a 32-byte shared secret, and paste it into `FALLBACK_SHARED_SECRET` (or Script Properties `SHARED_SECRET`) in Apps Script.
+3. Click **Deploy → New deployment → Web app** (*Execute as: Me*, *Who has access: Anyone*), authorize Drive access, and copy the `/exec` URL back into **Settings → Google Drive**.
+4. Click **Save Drive Sync** → **Test Connection**.
+
+**Drive folder layout:**
+```text
+MultiZmail Archive/
+├── _backup/workspace-meta.json          # Businesses, identities, labels, folder/star states
+└── <domain>/<YYYY>/<MM>/
+    ├── inbound/<timestamp>_<slug>.eml + .json
+    └── outbound/<timestamp>_<slug>.eml + .json
+```
+
+- **Safe Idempotent Restore:** Restoring from Drive automatically skips emails already in D1 (matched by `rfc_message_id` / `edge_id` — zero duplicates, never deletes existing mail).
+- **Large Dataset Chunking:** Choose `3 / 5 / 10` emails per chunk (default `3` stays well under Cloudflare Free's 50 subrequests/request limit) with live progress bar, auto-retry, Stop button, and real-time activity log.
+
+---
+
 ## Local Development & Testing
 
 ```bash
 # Run typechecking across all workspaces
 pnpm typecheck
 
-# Run full unit, integration & security test suite (32 tests)
+# Run full unit, integration & security test suite (37 tests)
 pnpm test
 
 # Build all packages, web UI, and worker bundles
@@ -207,7 +233,7 @@ multizmail/
 ├── packages/
 │   └── shared/         # Shared TypeScript DTOs, Zod validation, SSRF guards & search parser
 ├── schemas/            # Reference SQL schemas & API contracts
-├── scripts/            # Local SQLite + Maildir backup scripts (PowerShell & Bash)
+├── scripts/            # Google Apps Script Drive bridge (google-drive-bridge.gs) & local backup scripts
 └── docs/               # Product requirements, system architecture, DB schema & API docs
 ```
 
