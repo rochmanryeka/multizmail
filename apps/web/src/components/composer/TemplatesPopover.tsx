@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Bookmark, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
-import { escapeHtmlText } from '@multibiz/shared';
+import { escapeHtmlText } from '@zvmail/shared';
 import {
   createReplyTemplate,
   deleteReplyTemplate,
@@ -11,8 +11,6 @@ import {
 } from '../../lib/templates.js';
 
 interface TemplatesPopoverProps {
-  businessId: string;
-  businessName: string;
   currentSubject: string;
   currentBodyHtml: string;
   currentBodyText: string;
@@ -20,8 +18,6 @@ interface TemplatesPopoverProps {
 }
 
 export function TemplatesPopover({
-  businessId,
-  businessName,
   currentSubject,
   currentBodyHtml,
   currentBodyText,
@@ -35,7 +31,6 @@ export function TemplatesPopover({
   const [title, setTitle] = useState('');
   const [subject, setSubject] = useState('');
   const [bodyText, setBodyText] = useState('');
-  const [scopedToBiz, setScopedToBiz] = useState(true);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -64,16 +59,14 @@ export function TemplatesPopover({
 
   const visibleTemplates = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return templates
-      .filter((t) => t.businessId === null || t.businessId === businessId)
-      .filter(
-        (t) =>
-          !q ||
-          t.title.toLowerCase().includes(q) ||
-          t.subject.toLowerCase().includes(q) ||
-          t.bodyText.toLowerCase().includes(q),
-      );
-  }, [templates, businessId, search]);
+    return templates.filter(
+      (t) =>
+        !q ||
+        t.title.toLowerCase().includes(q) ||
+        t.subject.toLowerCase().includes(q) ||
+        t.bodyText.toLowerCase().includes(q),
+    );
+  }, [templates, search]);
 
   const startSaveCurrentDraft = () => {
     const cleanHtml = stripSignatureBlock(currentBodyHtml);
@@ -84,7 +77,6 @@ export function TemplatesPopover({
     setTitle(currentSubject.trim() || '');
     setSubject(currentSubject.trim());
     setBodyText(extractedText);
-    setScopedToBiz(true);
     setMode('form');
   };
 
@@ -93,7 +85,6 @@ export function TemplatesPopover({
     setTitle('');
     setSubject('');
     setBodyText('');
-    setScopedToBiz(true);
     setMode('form');
   };
 
@@ -102,7 +93,6 @@ export function TemplatesPopover({
     setTitle(tpl.title);
     setSubject(tpl.subject);
     setBodyText(tpl.bodyText);
-    setScopedToBiz(tpl.businessId !== null);
     setMode('form');
   };
 
@@ -121,14 +111,14 @@ export function TemplatesPopover({
           subject: subject.trim(),
           bodyHtml: htmlFromText,
           bodyText: bodyText.trim(),
-          businessId: scopedToBiz ? businessId : null,
+          businessId: null,
         })
       : createReplyTemplate({
           title: title.trim(),
           subject: subject.trim(),
           bodyHtml: htmlFromText,
           bodyText: bodyText.trim(),
-          businessId: scopedToBiz ? businessId : null,
+          businessId: null,
         });
 
     setTemplates(next);
@@ -201,7 +191,7 @@ export function TemplatesPopover({
               <div className="max-h-56 divide-y divide-[var(--hairline)] overflow-y-auto">
                 {visibleTemplates.length === 0 ? (
                   <div className="px-3 py-5 text-center text-[12px] text-[var(--ink-muted)]">
-                    No saved templates yet for this workspace.
+                    No saved templates yet.
                   </div>
                 ) : (
                   visibleTemplates.map((tpl) => (
@@ -220,9 +210,6 @@ export function TemplatesPopover({
                         <div className="flex items-center gap-1.5">
                           <span className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
                             {tpl.title}
-                          </span>
-                          <span className="shrink-0 rounded bg-[var(--surface-elevated)] px-1.5 py-0.5 text-[9px] font-medium text-[var(--ink-muted)]">
-                            {tpl.businessId ? businessName : 'All'}
                           </span>
                         </div>
                         <p className="mt-0.5 truncate text-[11px] text-[var(--ink-muted)]">
@@ -310,16 +297,6 @@ export function TemplatesPopover({
                   className="w-full rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] p-2 text-[12px] text-[var(--ink-primary)] outline-none focus:border-[var(--accent)]"
                 />
               </div>
-              <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--ink-secondary)] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={scopedToBiz}
-                  onChange={(e) => setScopedToBiz(e.target.checked)}
-                  className="h-3.5 w-3.5 accent-[var(--accent)]"
-                />
-                <span>Only for {businessName}</span>
-              </label>
-
               <div className="flex items-center justify-end gap-1.5 pt-1">
                 <button
                   type="button"

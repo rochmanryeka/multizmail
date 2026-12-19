@@ -7,7 +7,7 @@ BACKUP_DIR="${BACKUP_DIR:-./backups}"
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "${STAGE_DIR}"' EXIT
-ARCHIVE_PATH="${BACKUP_DIR}/multizmail-backup-${TIMESTAMP}.tar.gz"
+ARCHIVE_PATH="${BACKUP_DIR}/zvmail-backup-${TIMESTAMP}.tar.gz"
 
 mkdir -p "${BACKUP_DIR}"
 chmod 700 "${BACKUP_DIR}"

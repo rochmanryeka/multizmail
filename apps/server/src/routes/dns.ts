@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { dkimSelectorSchema } from '@multibiz/shared';
+import { dkimSelectorSchema } from '@zvmail/shared';
 import type { DbClient } from '../db/client.js';
 import { checkDomainDns, type DnsResolverLike } from '../dns/checker.js';
 

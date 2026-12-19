@@ -1,4 +1,4 @@
-import type { StorageMode } from '@multibiz/shared';
+import type { StorageMode } from '@zvmail/shared';
 import type { EdgeQueueRow, Env } from './types.js';
 
 export const MAX_D1_ONLY_BYTES = 5 * 1024 * 1024; // 5 MB safe limit for D1 chunking

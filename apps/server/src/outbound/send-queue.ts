@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { SendEmailRequest, SendEmailResponse } from '@multibiz/shared';
+import type { SendEmailRequest, SendEmailResponse } from '@zvmail/shared';
 import type { DbClient } from '../db/client.js';
 import type { SseHub } from '../sse/hub.js';
 import {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { X } from 'lucide-react';
-import type { ContactDTO, EmailAddress } from '@multibiz/shared';
+import type { ContactDTO, EmailAddress } from '@zvmail/shared';
 import { api } from '../../lib/api.js';
 
 interface RecipientFieldProps {

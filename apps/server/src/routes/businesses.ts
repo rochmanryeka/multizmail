@@ -5,6 +5,8 @@ import { Hono } from 'hono';
 import {
   createBusinessSchema,
   createIdentityInputSchema,
+  domainSchema,
+  emailAddressSchema,
   escapeHtmlText,
   testProviderSchema,
   updateBusinessSchema,
@@ -15,7 +17,7 @@ import {
   type OutboundProviderSummaryDTO,
   type ProviderType,
   type UpsertProviderInput,
-} from '@multibiz/shared';
+} from '@zvmail/shared';
 import { decryptJson, encryptJson } from '../crypto/vault.js';
 import type { DbClient } from '../db/client.js';
 import { buildOutboundEmail } from '../outbound/mime-builder.js';
@@ -183,16 +185,62 @@ function saveEncryptedProvider(
   return summarizeProvider(saved, masterKeyHex);
 }
 
+export interface SingleDomainSeed {
+  domain?: string;
+  name?: string;
+  defaultEmail?: string;
+}
+
+export function ensureConfiguredDomainSqlite(db: DbClient, seed?: SingleDomainSeed): void {
+  const rawDomain = seed?.domain?.trim().toLowerCase();
+  if (!rawDomain) return;
+
+  const domainParsed = domainSchema.safeParse(rawDomain);
+  if (!domainParsed.success) return;
+  const domain = domainParsed.data;
+
+  const existing = db.prepare(`SELECT id FROM businesses WHERE is_system = 0 LIMIT 1`).get() as
+    | { id: string }
+    | undefined;
+  if (existing) return;
+
+  const name = seed?.name?.trim() || domain;
+  const slug = slugify(name);
+  const bizId = 'biz_primary';
+
+  const rawEmail = seed?.defaultEmail?.trim().toLowerCase() || `hello@${domain}`;
+  const emailParsed = emailAddressSchema.safeParse({ address: rawEmail });
+  const defaultEmail = emailParsed.success
+    ? emailParsed.data.address.toLowerCase()
+    : `hello@${domain}`;
+
+  db.transaction(() => {
+    db.prepare(
+      `INSERT OR IGNORE INTO businesses (id, name, slug, domain, color, is_active, is_system)
+       VALUES (?, ?, ?, ?, '#2563EB', 1, 0)`,
+    ).run(bizId, name, slug, domain);
+
+    db.prepare(
+      `INSERT OR IGNORE INTO identities (
+        id, business_id, email, display_name, reply_to,
+        signature_html, signature_text, is_default
+      ) VALUES (?, ?, ?, ?, NULL, '', '', 1)`,
+    ).run('id_primary', bizId, defaultEmail, name);
+  })();
+}
+
 export function createBusinessRoutes(options: {
   db: DbClient;
   dataDir?: string;
   masterKeyHex: string;
   outboundRouter: OutboundRouter;
+  domainSeed?: SingleDomainSeed;
 }): Hono {
   const app = new Hono();
-  const { db, dataDir, masterKeyHex, outboundRouter } = options;
+  const { db, dataDir, masterKeyHex, outboundRouter, domainSeed } = options;
 
-  app.get('/businesses', (c) => {
+  function loadAllBusinesses(): BusinessDTO[] {
+    ensureConfiguredDomainSqlite(db, domainSeed);
     const bizRows = db
       .prepare(
         `SELECT b.*,
@@ -257,7 +305,7 @@ export function createBusinessRoutes(options: {
       provByBiz.set(p.business_id, summarizeProvider(p, masterKeyHex));
     }
 
-    const result: BusinessDTO[] = bizRows.map((b) => ({
+    return bizRows.map((b) => ({
       id: b.id,
       name: b.name,
       slug: b.slug,
@@ -269,11 +317,125 @@ export function createBusinessRoutes(options: {
       identities: idsByBiz.get(b.id) ?? [],
       provider: provByBiz.get(b.id) ?? null,
     }));
+  }
 
-    return c.json({ items: result });
+  app.get('/domain', (c) => {
+    const items = loadAllBusinesses();
+    const domain = items.find((b) => !b.isSystem) ?? null;
+    return c.json({ domain });
+  });
+
+  app.put('/domain', async (c) => {
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+
+    ensureConfiguredDomainSqlite(db, domainSeed);
+    const existing = db
+      .prepare(
+        `SELECT id, name, domain, color, is_active FROM businesses WHERE is_system = 0 ORDER BY created_at ASC LIMIT 1`,
+      )
+      .get() as
+      | { id: string; name: string; domain: string; color: string; is_active: number }
+      | undefined;
+
+    if (existing) {
+      const parsed = updateBusinessSchema.safeParse(raw.data);
+      if (!parsed.success) {
+        return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+      }
+      const d = parsed.data;
+      try {
+        db.prepare(
+          `UPDATE businesses
+           SET name = ?, domain = ?, color = ?, is_active = ?,
+               updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+           WHERE id = ?`,
+        ).run(
+          d.name ?? existing.name,
+          d.domain ?? existing.domain,
+          d.color ?? existing.color,
+          d.isActive !== undefined ? (d.isActive ? 1 : 0) : existing.is_active,
+          existing.id,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Database error';
+        if (msg.includes('UNIQUE')) {
+          return c.json({ error: 'CONFLICT', message: 'Domain already exists' }, 409);
+        }
+        return c.json({ error: 'INTERNAL_ERROR', message: 'Failed to update domain' }, 500);
+      }
+      const updated = loadAllBusinesses().find((b) => b.id === existing.id) ?? null;
+      return c.json({ domain: updated });
+    }
+
+    const parsed = createBusinessSchema.safeParse(raw.data);
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+
+    const data = parsed.data;
+    const bizId = `biz_${crypto.randomUUID()}`;
+    const slug = data.slug ?? slugify(data.name);
+
+    try {
+      db.transaction(() => {
+        db.prepare(
+          `INSERT INTO businesses (id, name, slug, domain, color, is_active, is_system)
+           VALUES (?, ?, ?, ?, ?, 1, 0)`,
+        ).run(bizId, data.name, slug, data.domain, data.color);
+
+        if (data.defaultIdentity) {
+          const idId = `id_${crypto.randomUUID()}`;
+          db.prepare(
+            `INSERT INTO identities (
+              id, business_id, email, display_name, reply_to,
+              signature_html, signature_text, is_default
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
+          ).run(
+            idId,
+            bizId,
+            data.defaultIdentity.email,
+            data.defaultIdentity.displayName,
+            data.defaultIdentity.replyTo ?? null,
+            data.defaultIdentity.signatureHtml,
+            data.defaultIdentity.signatureText,
+          );
+        }
+
+        if (data.provider) {
+          saveEncryptedProvider(db, bizId, data.provider, masterKeyHex);
+        }
+      })();
+      const created = loadAllBusinesses().find((b) => b.id === bizId) ?? null;
+      return c.json({ domain: created }, 201);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Database error';
+      if (msg.includes('UNIQUE')) {
+        return c.json({ error: 'CONFLICT', message: 'Slug, domain, or email already exists' }, 409);
+      }
+      return c.json({ error: 'INTERNAL_ERROR', message: 'Failed to configure domain' }, 500);
+    }
+  });
+
+  app.get('/businesses', (c) => {
+    return c.json({ items: loadAllBusinesses() });
   });
 
   app.post('/businesses', async (c) => {
+    ensureConfiguredDomainSqlite(db, domainSeed);
+    const existingPrimary = db
+      .prepare(`SELECT id FROM businesses WHERE is_system = 0 LIMIT 1`)
+      .get() as { id: string } | undefined;
+    if (existingPrimary) {
+      return c.json(
+        {
+          error: 'SINGLE_DOMAIN_ONLY',
+          message: 'zvmail supports a single domain. Update your existing domain configuration instead.',
+        },
+        409,
+      );
+    }
+
     const raw = await readJsonBody(c.req.raw);
     if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
     const parsed = createBusinessSchema.safeParse(raw.data);
@@ -610,7 +772,7 @@ export function createBusinessRoutes(options: {
           from: fromAddr,
           replyTo: defaultIdentity?.reply_to ?? null,
           to: [{ address: parsed.data.testEmail }],
-          subject: `MultiZmail Webmail Test — ${biz.name}`,
+          subject: `zvmail Webmail Test — ${biz.name}`,
           bodyHtml: `<p>Hello! This is an anti-spam deliverability test email from <strong>${escapeHtmlText(biz.name)}</strong> (${escapeHtmlText(biz.domain)}).</p>`,
           bodyText: `Hello! This is an anti-spam deliverability test email from ${biz.name} (${biz.domain}).`,
         });

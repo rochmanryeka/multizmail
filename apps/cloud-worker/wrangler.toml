@@ -1,4 +1,4 @@
-name = "multizmail-cloud"
+name = "zvmail-cloud"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"]
@@ -22,15 +22,21 @@ run_worker_first = ["/*", "!/assets/*", "!/favicon.svg"]
 STORAGE_MODE = "d1_only"
 MAX_OUTBOUND_ATTACHMENT_MB = "10"
 
+# Single-domain configuration (optional — auto-provisions your domain on first run;
+# you can also configure or edit it anytime in Settings -> Domain & Identities)
+# MAIL_DOMAIN = "yourdomain.com"
+# MAIL_NAME = "zvmail"
+# MAIL_DEFAULT_EMAIL = "hello@yourdomain.com"
+
 [[d1_databases]]
 binding = "DB"
-database_name = "multizmail-db"
+database_name = "zvmail-db"
 database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 
 # Optional — uncomment when using STORAGE_MODE = "r2"
 # [[r2_buckets]]
 # binding = "MAIL_BUCKET"
-# bucket_name = "multizmail-raw-mail"
+# bucket_name = "zvmail-raw-mail"
 
 # Required secrets (set via CLI, NEVER commit secrets here):
 #   wrangler secret put APP_MASTER_KEY    # 64-char hex (32 bytes) for AES-256-GCM encryption

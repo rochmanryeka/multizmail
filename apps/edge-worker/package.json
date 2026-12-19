@@ -1,5 +1,5 @@
 {
-  "name": "@multibiz/edge-worker",
+  "name": "@zvmail/edge-worker",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -11,7 +11,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@multibiz/shared": "workspace:*"
+    "@zvmail/shared": "workspace:*"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250321.0",

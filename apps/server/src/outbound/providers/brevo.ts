@@ -1,4 +1,4 @@
-import { stripHeaderCrlf } from '@multibiz/shared';
+import { stripHeaderCrlf } from '@zvmail/shared';
 import type { BuiltOutboundEmail } from '../mime-builder.js';
 import type { BrevoProviderConfig, ProviderSendResult } from './types.js';
 

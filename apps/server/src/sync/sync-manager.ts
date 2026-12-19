@@ -1,4 +1,4 @@
-import type { SyncStatusDTO } from '@multibiz/shared';
+import type { SyncStatusDTO } from '@zvmail/shared';
 import type { DbClient } from '../db/client.js';
 import type { SseHub } from '../sse/hub.js';
 import type { EdgeClient } from './edge-client.js';

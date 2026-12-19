@@ -15,17 +15,16 @@ import {
 } from 'lucide-react';
 import {
   parseSearchQuery,
-  type BusinessDTO,
   type MailFolder,
   type SyncStatusDTO,
-} from '@multibiz/shared';
+} from '@zvmail/shared';
 import { ZmailLogo } from '../brand/ZmailLogo.js';
 
 interface TopSearchBarProps {
   searchInputRef: RefObject<HTMLInputElement | null>;
   query: string;
   onQueryChange: (q: string) => void;
-  businesses: BusinessDTO[];
+  configuredDomain?: string | null;
   darkMode: boolean;
   onToggleDarkMode: () => void;
   layoutMode: 'split' | 'classic';
@@ -50,7 +49,7 @@ export function TopSearchBar(props: TopSearchBarProps) {
     searchInputRef,
     query,
     onQueryChange,
-    businesses,
+    configuredDomain,
     darkMode,
     onToggleDarkMode,
     layoutMode,
@@ -72,18 +71,15 @@ export function TopSearchBar(props: TopSearchBarProps) {
   const [fFrom, setFFrom] = useState('');
   const [fTo, setFTo] = useState('');
   const [fText, setFText] = useState('');
-  const [fBiz, setFBiz] = useState('');
   const [fFolder, setFFolder] = useState<'' | MailFolder>('');
   const [fHasAttachment, setFHasAttachment] = useState(false);
   const [fUnread, setFUnread] = useState(false);
   const [fStarred, setFStarred] = useState(false);
 
-  const userBusinesses = businesses.filter((b) => !b.isSystem);
   const parsedCurrent = parseSearchQuery(query);
   const activeFilterCount =
     parsedCurrent.from.length +
     parsedCurrent.to.length +
-    parsedCurrent.biz.length +
     (parsedCurrent.folder ? 1 : 0) +
     (parsedCurrent.hasAttachment ? 1 : 0) +
     (parsedCurrent.isUnread !== undefined ? 1 : 0) +
@@ -98,7 +94,6 @@ export function TopSearchBar(props: TopSearchBarProps) {
     setFFrom(parsed.from.join(', '));
     setFTo(parsed.to.join(', '));
     setFText(parsed.freeText);
-    setFBiz(parsed.biz[0] ?? '');
     setFFolder(parsed.folder ?? '');
     setFHasAttachment(parsed.hasAttachment);
     setFUnread(parsed.isUnread === true);
@@ -137,9 +132,6 @@ export function TopSearchBar(props: TopSearchBarProps) {
     for (const part of fTo.split(',').map((s) => s.trim()).filter(Boolean)) {
       parts.push(`to:${quoteIfNeeded(part)}`);
     }
-    if (fBiz.trim()) {
-      parts.push(`biz:${quoteIfNeeded(fBiz)}`);
-    }
     if (fFolder) {
       parts.push(`in:${fFolder}`);
     }
@@ -163,7 +155,6 @@ export function TopSearchBar(props: TopSearchBarProps) {
     setFFrom('');
     setFTo('');
     setFText('');
-    setFBiz('');
     setFFolder('');
     setFHasAttachment(false);
     setFUnread(false);
@@ -200,7 +191,7 @@ export function TopSearchBar(props: TopSearchBarProps) {
         <div className="flex items-center gap-2 pl-0.5 sm:pl-1">
           <ZmailLogo size={26} />
           <span className="hidden text-[20px] font-medium tracking-tight text-[var(--ink-secondary)] sm:inline">
-            MultiZmail
+            zvmail
           </span>
         </div>
       </div>
@@ -350,37 +341,20 @@ export function TopSearchBar(props: TopSearchBarProps) {
                 />
               </div>
 
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block font-medium text-[var(--ink-muted)]">Business</label>
-                  <select
-                    value={fBiz}
-                    onChange={(e) => setFBiz(e.target.value)}
-                    className={filterInputCls}
-                  >
-                    <option value="">All businesses</option>
-                    {userBusinesses.map((b) => (
-                      <option key={b.id} value={b.slug}>
-                        {b.name} ({b.domain})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1 block font-medium text-[var(--ink-muted)]">Search in</label>
-                  <select
-                    value={fFolder}
-                    onChange={(e) => setFFolder(e.target.value as '' | MailFolder)}
-                    className={filterInputCls}
-                  >
-                    <option value="">Current folder</option>
-                    <option value="inbox">Inbox</option>
-                    <option value="sent">Sent</option>
-                    <option value="archive">Archive</option>
-                    <option value="spam">Spam</option>
-                    <option value="trash">Trash</option>
-                  </select>
-                </div>
+              <div>
+                <label className="mb-1 block font-medium text-[var(--ink-muted)]">Search in</label>
+                <select
+                  value={fFolder}
+                  onChange={(e) => setFFolder(e.target.value as '' | MailFolder)}
+                  className={filterInputCls}
+                >
+                  <option value="">Current folder</option>
+                  <option value="inbox">Inbox</option>
+                  <option value="sent">Sent</option>
+                  <option value="archive">Archive</option>
+                  <option value="spam">Spam</option>
+                  <option value="trash">Trash</option>
+                </select>
               </div>
 
               <div className="flex flex-wrap items-center gap-4 pt-1">
@@ -448,7 +422,7 @@ export function TopSearchBar(props: TopSearchBarProps) {
                   : 'bg-zinc-400'
             }`}
           />
-          <span>{appMode === 'cloud' ? 'Active' : 'Local'}</span>
+          <span>{configuredDomain || (appMode === 'cloud' ? 'Active' : 'Local')}</span>
         </div>
 
         <button

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
-import { edgePushWebhookSchema } from '@multibiz/shared';
+import { edgePushWebhookSchema } from '@zvmail/shared';
 import type { SseHub } from '../sse/hub.js';
 import type { SyncManager } from '../sync/sync-manager.js';
 

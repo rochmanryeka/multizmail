@@ -14,7 +14,7 @@ import {
   type ThreadDetailDTO,
   type ThreadListResponse,
   type ThreadSummaryDTO,
-} from '@multibiz/shared';
+} from '@zvmail/shared';
 import type { DbClient } from '../db/client.js';
 import { recalculateThreadStats } from '../sync/thread-resolver.js';
 

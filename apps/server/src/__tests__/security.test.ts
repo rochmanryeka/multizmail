@@ -10,7 +10,7 @@ import {
   smtpProviderConfigSchema,
   validateGoogleAppsScriptUrl,
   validateGoogleDriveFolderUrl,
-} from '@multibiz/shared';
+} from '@zvmail/shared';
 import { createApp } from '../app.js';
 import { createDbClient, type DbClient } from '../db/client.js';
 import { formatEmailAddress } from '../outbound/mime-builder.js';

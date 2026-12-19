@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
 import { Maximize2, Minimize2, Moon, ShieldAlert, Sun } from 'lucide-react';
-import type { AttachmentDTO } from '@multibiz/shared';
+import type { AttachmentDTO } from '@zvmail/shared';
 
 interface SandboxedEmailFrameProps {
   html: string;

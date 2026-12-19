@@ -11,9 +11,8 @@ import {
   Star,
   Tag,
   Trash2,
-  X,
 } from 'lucide-react';
-import type { BulkThreadAction, DraftDTO, LabelDTO, ThreadSummaryDTO } from '@multibiz/shared';
+import type { BulkThreadAction, DraftDTO, LabelDTO, ThreadSummaryDTO } from '@zvmail/shared';
 import { formatFullDateTime, formatRelativeTime } from '../../lib/format.js';
 
 interface ThreadListProps {
@@ -29,10 +28,6 @@ interface ThreadListProps {
   isLoadingMore: boolean;
   onLoadMore: () => void;
   onRefresh: () => void;
-  isUnifiedMode: boolean;
-  activeBusinessName: string | null;
-  activeBusinessColor: string | null;
-  onClearBusinessFilter: () => void;
   selectedThreadId: string | null;
   checkedIds: Set<string>;
   onToggleCheck: (id: string, shiftKey?: boolean) => void;
@@ -60,10 +55,6 @@ export function ThreadList(props: ThreadListProps) {
     isLoadingMore,
     onLoadMore,
     onRefresh,
-    isUnifiedMode,
-    activeBusinessName,
-    activeBusinessColor,
-    onClearBusinessFilter,
     selectedThreadId,
     checkedIds,
     onToggleCheck,
@@ -272,24 +263,6 @@ export function ThreadList(props: ThreadListProps) {
                   strokeWidth={1.85}
                 />
               </button>
-
-              {activeBusinessName && (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--hairline)] bg-[var(--surface-shell)] py-0.5 pr-1.5 pl-2.5 text-[12px] font-medium text-[var(--ink-secondary)]">
-                  <span
-                    className="h-2 w-2 rounded-full"
-                    style={{ backgroundColor: activeBusinessColor ?? 'var(--accent)' }}
-                  />
-                  <span>{activeBusinessName}</span>
-                  <button
-                    type="button"
-                    onClick={onClearBusinessFilter}
-                    className="rounded-full p-0.5 text-[var(--ink-muted)] hover:bg-black/8 hover:text-[var(--ink-primary)] cursor-pointer"
-                    title="Show All Businesses"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </span>
-              )}
             </div>
           )}
         </div>
@@ -404,7 +377,7 @@ export function ThreadList(props: ThreadListProps) {
               Nothing in this view
             </div>
             <p className="text-[12px] text-[var(--ink-muted)]">
-              Messages matching this folder and workspace will appear here.
+              Messages matching this folder will appear here.
             </p>
           </div>
         ) : (
@@ -506,18 +479,8 @@ export function ThreadList(props: ThreadListProps) {
                         </span>
                       </div>
 
-                      {/* Business badge + Labels + Subject — Snippet */}
+                      {/* Labels + Subject — Snippet */}
                       <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden sm:gap-2">
-                        {isUnifiedMode && (
-                          <span className="inline-flex shrink-0 items-center gap-1 rounded bg-black/5 px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] dark:bg-white/10">
-                            <span
-                              className="h-1.5 w-1.5 rounded-full"
-                              style={{ backgroundColor: thread.businessColor }}
-                            />
-                            {thread.businessName}
-                          </span>
-                        )}
-
                         {thread.labels.map((l) => (
                           <span
                             key={l.id}
@@ -689,15 +652,6 @@ export function ThreadList(props: ThreadListProps) {
                     </div>
 
                     <div className="mt-0.5 flex items-center gap-1.5">
-                      {isUnifiedMode && (
-                        <span className="inline-flex shrink-0 items-center gap-1 rounded bg-black/5 px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)] dark:bg-white/10">
-                          <span
-                            className="h-1.5 w-1.5 rounded-full"
-                            style={{ backgroundColor: thread.businessColor }}
-                          />
-                          {thread.businessName}
-                        </span>
-                      )}
                       <span
                         className={`truncate text-[13px] ${
                           isUnread

@@ -1,5 +1,5 @@
 {
-  "name": "@multibiz/web",
+  "name": "@zvmail/web",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -11,7 +11,7 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
-    "@multibiz/shared": "workspace:*",
+    "@zvmail/shared": "workspace:*",
     "@tanstack/react-query": "^5.69.0",
     "@tiptap/extension-link": "^2.11.5",
     "@tiptap/extension-underline": "^2.11.5",

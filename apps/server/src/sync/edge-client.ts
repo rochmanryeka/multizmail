@@ -2,7 +2,7 @@ import type {
   EdgeAckResponse,
   EdgePendingResponse,
   StorageMode,
-} from '@multibiz/shared';
+} from '@zvmail/shared';
 
 export interface EdgeHealthResponse {
   ok: boolean;

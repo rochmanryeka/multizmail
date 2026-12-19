@@ -14,7 +14,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { BusinessDTO, LabelDTO, StorageUsageDTO } from '@multibiz/shared';
+import type { LabelDTO, StorageUsageDTO } from '@zvmail/shared';
 import { formatBytes } from '../../lib/format.js';
 import { ZmailLogo } from '../brand/ZmailLogo.js';
 
@@ -32,9 +32,7 @@ interface SidebarProps {
   collapsed: boolean;
   mobileOpen?: boolean;
   onCloseMobile?: () => void;
-  businesses: BusinessDTO[];
-  selectedBusinessId: string | null;
-  onSelectBusiness: (id: string | null) => void;
+  totalUnread: number;
   selectedFolder: NavFolder;
   onSelectFolder: (folder: NavFolder) => void;
   labels: LabelDTO[];
@@ -45,7 +43,6 @@ interface SidebarProps {
   draftCount: number;
   storageUsage?: StorageUsageDTO;
   onCompose: () => void;
-  onOpenSettings: () => void;
   onOpenStorage: () => void;
 }
 
@@ -67,9 +64,7 @@ export function Sidebar(props: SidebarProps) {
     collapsed,
     mobileOpen = false,
     onCloseMobile,
-    businesses,
-    selectedBusinessId,
-    onSelectBusiness,
+    totalUnread,
     selectedFolder,
     onSelectFolder,
     labels,
@@ -80,16 +75,12 @@ export function Sidebar(props: SidebarProps) {
     draftCount,
     storageUsage,
     onCompose,
-    onOpenSettings,
     onOpenStorage,
   } = props;
 
   const [addingLabel, setAddingLabel] = useState(false);
   const [newLabelName, setNewLabelName] = useState('');
   const [newLabelColor, setNewLabelColor] = useState(LABEL_COLORS[0]!);
-
-  const visibleBusinesses = businesses.filter((b) => !b.isSystem || b.unreadCount > 0);
-  const totalUnread = businesses.reduce((sum, b) => sum + b.unreadCount, 0);
 
   const handleCreateLabel = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -118,7 +109,7 @@ export function Sidebar(props: SidebarProps) {
           <div className="flex items-center gap-2">
             <ZmailLogo size={24} />
             <span className="text-[17px] font-medium tracking-tight text-[var(--ink-secondary)]">
-              MultiZmail
+              zvmail
             </span>
           </div>
           <button
@@ -159,9 +150,7 @@ export function Sidebar(props: SidebarProps) {
             const active = selectedFolder === f.id && selectedLabelId === null;
             const badge =
               f.id === 'inbox'
-                ? selectedBusinessId
-                  ? (businesses.find((b) => b.id === selectedBusinessId)?.unreadCount ?? 0)
-                  : totalUnread
+                ? totalUnread
                 : f.id === 'drafts'
                   ? draftCount
                   : 0;
@@ -206,83 +195,6 @@ export function Sidebar(props: SidebarProps) {
             );
           })}
         </nav>
-
-        {/* Multi-Business Workspaces */}
-        {!isCompact && (
-          <div className="mt-5 pr-3">
-            <div className="flex items-center justify-between pr-2 pb-1.5 pl-6">
-              <span className="text-[13px] font-medium text-[var(--ink-secondary)]">
-                Businesses
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  onCloseMobile?.();
-                  onOpenSettings();
-                }}
-                className="flex h-6 w-6 items-center justify-center rounded-full text-[var(--ink-muted)] hover:bg-black/6 hover:text-[var(--ink-primary)] dark:hover:bg-white/10 cursor-pointer"
-                title="Manage businesses & domains"
-              >
-                <Plus className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="space-y-0.5">
-              <button
-                type="button"
-                onClick={() => {
-                  onSelectBusiness(null);
-                  onCloseMobile?.();
-                }}
-                className={`flex h-8 w-full items-center justify-between rounded-r-full pr-4 pl-6 text-[14px] transition-colors cursor-pointer ${
-                  selectedBusinessId === null
-                    ? 'bg-[var(--surface-nav-active)] font-semibold text-[var(--ink-nav-active)]'
-                    : 'text-[var(--ink-secondary)] hover:bg-black/5 dark:hover:bg-white/8'
-                }`}
-              >
-                <span className="flex min-w-0 items-center gap-3.5">
-                  <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-[var(--accent)]" />
-                  <span className="truncate">All Businesses</span>
-                </span>
-                {totalUnread > 0 && (
-                  <span className="tabular-nums text-[12px] font-semibold">{totalUnread}</span>
-                )}
-              </button>
-
-              {visibleBusinesses.map((biz) => {
-                const active = selectedBusinessId === biz.id;
-                return (
-                  <button
-                    key={biz.id}
-                    type="button"
-                    onClick={() => {
-                      onSelectBusiness(biz.id);
-                      onCloseMobile?.();
-                    }}
-                    className={`flex h-8 w-full items-center justify-between rounded-r-full pr-4 pl-6 text-[14px] transition-colors cursor-pointer ${
-                      active
-                        ? 'bg-[var(--surface-nav-active)] font-semibold text-[var(--ink-nav-active)]'
-                        : 'text-[var(--ink-secondary)] hover:bg-black/5 dark:hover:bg-white/8'
-                    }`}
-                  >
-                    <span className="flex min-w-0 items-center gap-3.5">
-                      <span
-                        className="h-2.5 w-2.5 shrink-0 rounded-full"
-                        style={{ backgroundColor: biz.color }}
-                      />
-                      <span className="truncate">{biz.name}</span>
-                    </span>
-                    {biz.unreadCount > 0 && (
-                      <span className="tabular-nums text-[12px] font-semibold">
-                        {biz.unreadCount}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
 
         {/* Labels */}
         {!isCompact && (

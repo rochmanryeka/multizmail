@@ -201,7 +201,7 @@ importers:
 
   apps/cloud-worker:
     dependencies:
-      '@multibiz/shared':
+      '@zvmail/shared':
         specifier: workspace:*
         version: link:../../packages/shared
       hono:
@@ -235,7 +235,7 @@ importers:
 
   apps/edge-worker:
     dependencies:
-      '@multibiz/shared':
+      '@zvmail/shared':
         specifier: workspace:*
         version: link:../../packages/shared
     devDependencies:
@@ -257,7 +257,7 @@ importers:
       '@hono/node-server':
         specifier: ^2.1.13
         version: 2.1.13(hono@4.13.27)
-      '@multibiz/shared':
+      '@zvmail/shared':
         specifier: workspace:*
         version: link:../../packages/shared
       better-sqlite3:
@@ -300,9 +300,6 @@ importers:
 
   apps/web:
     dependencies:
-      '@multibiz/shared':
-        specifier: workspace:*
-        version: link:../../packages/shared
       '@tanstack/react-query':
         specifier: ^5.69.0
         version: 5.108.7(@types/react@19.3.3)(react@19.3.1)
@@ -321,6 +318,9 @@ importers:
       '@tiptap/starter-kit':
         specifier: ^2.11.5
         version: 2.27.3
+      '@zvmail/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
       dompurify:
         specifier: ^3.2.4
         version: 3.5.1

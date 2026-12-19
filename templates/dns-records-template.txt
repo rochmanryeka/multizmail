@@ -1,11 +1,11 @@
 # ==============================================================================
-# Template DNS Cloudflare untuk Setiap Domain Bisnis (Contoh: bisnisA.com)
+# Template DNS Cloudflare untuk Domain zvmail Anda (Contoh: yourdomain.com)
 # PENTING: Semua record email (MX, TXT, DKIM CNAME) harus DNS ONLY (Grey Cloud)!
 # ==============================================================================
 
 # 1. MX Records (Inbound → Cloudflare Email Routing)
 #    Catatan: Cloudflare akan membuat ini otomatis saat Anda mengaktifkan Email Routing.
-#    Arahkan "Catch-all address" di Cloudflare Email Routing → "Send to a Worker" → multibiz-edge-mail-worker
+#    Arahkan "Catch-all address" di Cloudflare Email Routing → "Send to a Worker" → zvmail-cloud (atau zvmail-edge)
 @        MX    13   route1.mx.cloudflare.net
 @        MX    69   route2.mx.cloudflare.net
 @        MX    86   route3.mx.cloudflare.net
@@ -26,4 +26,4 @@
 
 # 4. DMARC Record (Wajib untuk reputasi Gmail/Outlook)
 #    Minggu 1 pakai p=none untuk observasi; setelah lulus tes naikkan ke p=quarantine
-_dmarc   TXT   "v=DMARC1; p=quarantine; pct=100; adkim=r; aspf=r; rua=mailto:dmarc@bisnisA.com"
+_dmarc   TXT   "v=DMARC1; p=quarantine; pct=100; adkim=r; aspf=r; rua=mailto:dmarc@yourdomain.com"

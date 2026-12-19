@@ -1,4 +1,4 @@
-import { dkimSelectorSchema, type DnsCheckResult } from '@multibiz/shared';
+import { dkimSelectorSchema, type DnsCheckResult } from '@zvmail/shared';
 
 interface DohAnswer {
   name: string;

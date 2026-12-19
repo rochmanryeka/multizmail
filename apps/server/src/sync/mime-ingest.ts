@@ -8,7 +8,7 @@ import {
   sanitizeMimeType,
   type AuthResults,
   type EmailAddress,
-} from '@multibiz/shared';
+} from '@zvmail/shared';
 import { SYSTEM_UNASSIGNED_BUSINESS_ID, type DbClient } from '../db/client.js';
 import {
   cleanMessageId,

@@ -1,17 +1,17 @@
 /**
- * MultiZmail — Google Drive Archive Sync & Restore Bridge (Google Apps Script)
+ * zvmail — Google Drive Archive Sync & Restore Bridge (Google Apps Script)
  *
  * Setup / Update (2 minutes, 100% Free, never expires):
  * 1. Open https://script.google.com while signed into your Google account (e.g. you@gmail.com)
  * 2. Paste this entire file into Code.gs and set Script Property SHARED_SECRET (recommended) or FALLBACK_SHARED_SECRET
- *    Optionally set Script Property ALLOWED_ROOT_FOLDER_NAME (default: "MultiZmail Archive") or ALLOWED_ROOT_FOLDER_ID
+ *    Optionally set Script Property ALLOWED_ROOT_FOLDER_NAME (default: "zvmail Archive") or ALLOWED_ROOT_FOLDER_ID
  * 3. First time: Deploy -> New deployment -> Web app (Execute as: Me, Who has access: Anyone)
  *    Updating existing deployment: Deploy -> Manage deployments -> Edit (pencil) -> Version: New version -> Deploy
  *    (Updating in-place keeps your exact same /exec URL!)
  */
 
 const FALLBACK_SHARED_SECRET = 'PASTE_YOUR_SHARED_SECRET_HERE';
-const DEFAULT_ROOT_FOLDER_NAME = 'MultiZmail Archive';
+const DEFAULT_ROOT_FOLDER_NAME = 'zvmail Archive';
 const ANTI_REPLAY_WINDOW_SEC = 300; // 5 minutes
 const BACKUP_FOLDER_NAME = '_backup';
 const METADATA_FILENAME = 'workspace-meta.json';

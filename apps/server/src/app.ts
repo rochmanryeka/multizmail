@@ -4,12 +4,16 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
-import type { StorageHealthLevel, StorageUsageDTO } from '@multibiz/shared';
+import type { StorageHealthLevel, StorageUsageDTO } from '@zvmail/shared';
 import type { DbClient } from './db/client.js';
 import type { DnsResolverLike } from './dns/checker.js';
 import type { OutboundRouter } from './outbound/router.js';
 import type { OutboundSendQueue } from './outbound/send-queue.js';
-import { createBusinessRoutes } from './routes/businesses.js';
+import {
+  createBusinessRoutes,
+  ensureConfiguredDomainSqlite,
+  type SingleDomainSeed,
+} from './routes/businesses.js';
 import { createDnsRoutes } from './routes/dns.js';
 import { createDraftAndSendRoutes } from './routes/drafts.js';
 import { createLabelAndContactRoutes } from './routes/labels.js';
@@ -33,6 +37,7 @@ export interface CreateAppOptions {
   outboundRouter: OutboundRouter;
   sendQueue: OutboundSendQueue;
   dnsResolver?: DnsResolverLike;
+  domainSeed?: SingleDomainSeed;
 }
 
 const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -474,6 +479,8 @@ export function createApp(options: CreateAppOptions): Hono {
     return c.json(payload);
   });
 
+  ensureConfiguredDomainSqlite(options.db, options.domainSeed);
+
   app.route(
     '/api',
     createBusinessRoutes({
@@ -481,6 +488,7 @@ export function createApp(options: CreateAppOptions): Hono {
       dataDir: options.dataDir,
       masterKeyHex: options.masterKeyHex,
       outboundRouter: options.outboundRouter,
+      domainSeed: options.domainSeed,
     }),
   );
   app.route('/api', createThreadRoutes(options.db, options.dataDir));

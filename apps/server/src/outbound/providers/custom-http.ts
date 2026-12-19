@@ -1,6 +1,6 @@
 import dns from 'node:dns/promises';
 import https from 'node:https';
-import { isPrivateOrLocalHost, sanitizeMimeType, validateSafeHttpsUrl } from '@multibiz/shared';
+import { isPrivateOrLocalHost, sanitizeMimeType, validateSafeHttpsUrl } from '@zvmail/shared';
 import { formatEmailAddress, type BuiltOutboundEmail } from '../mime-builder.js';
 import type { CustomHttpProviderConfig, ProviderSendResult } from './types.js';
 

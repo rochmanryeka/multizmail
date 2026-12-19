@@ -17,17 +17,14 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { BusinessDTO } from '@multibiz/shared';
 import type { NavFolder } from './Sidebar.js';
 
 interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
-  businesses: BusinessDTO[];
   darkMode: boolean;
   layoutMode: 'split' | 'classic';
   appMode: 'cloud' | 'local';
-  onSelectBusiness: (id: string | null) => void;
   onSelectFolder: (folder: NavFolder) => void;
   onToggleDarkMode: () => void;
   onToggleLayoutMode: () => void;
@@ -39,7 +36,7 @@ interface CommandPaletteProps {
 interface PaletteAction {
   id: string;
   label: string;
-  group: 'Actions' | 'Navigate' | 'Workspaces';
+  group: 'Actions' | 'Navigate';
   hint: string;
   icon?: ComponentType<{ className?: string }>;
   color?: string;
@@ -50,11 +47,9 @@ export function CommandPalette(props: CommandPaletteProps) {
   const {
     open,
     onClose,
-    businesses,
     darkMode,
     layoutMode,
     appMode,
-    onSelectBusiness,
     onSelectFolder,
     onToggleDarkMode,
     onToggleLayoutMode,
@@ -205,30 +200,6 @@ export function CommandPalette(props: CommandPaletteProps) {
           onClose();
         },
       },
-      {
-        id: 'biz-all',
-        label: 'Switch workspace: All Businesses (Unified)',
-        group: 'Workspaces',
-        hint: 'Workspace',
-        color: '#0b57d0',
-        run: () => {
-          onSelectBusiness(null);
-          onClose();
-        },
-      },
-      ...businesses
-        .filter((b) => !b.isSystem)
-        .map<PaletteAction>((b) => ({
-          id: `biz-${b.id}`,
-          label: `Switch workspace: ${b.name} (${b.domain})`,
-          group: 'Workspaces',
-          hint: 'Workspace',
-          color: b.color,
-          run: () => {
-            onSelectBusiness(b.id);
-            onClose();
-          },
-        })),
     ];
 
     if (!q) return all;
@@ -243,7 +214,6 @@ export function CommandPalette(props: CommandPaletteProps) {
     appMode,
     darkMode,
     layoutMode,
-    businesses,
     onCompose,
     onClose,
     onTriggerSync,
@@ -251,7 +221,6 @@ export function CommandPalette(props: CommandPaletteProps) {
     onToggleLayoutMode,
     onOpenSettings,
     onSelectFolder,
-    onSelectBusiness,
   ]);
 
   useEffect(() => {
@@ -318,7 +287,7 @@ export function CommandPalette(props: CommandPaletteProps) {
             type="text"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
-            placeholder="Type a command, folder, or workspace..."
+            placeholder="Type a command or folder..."
             className="flex-1 bg-transparent text-[13px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)]"
             autoFocus
           />

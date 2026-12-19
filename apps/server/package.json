@@ -1,5 +1,5 @@
 {
-  "name": "@multibiz/server",
+  "name": "@zvmail/server",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.1.13",
-    "@multibiz/shared": "workspace:*",
+    "@zvmail/shared": "workspace:*",
     "better-sqlite3": "^12.2.0",
     "dotenv": "^16.4.7",
     "hono": "^4.7.5",

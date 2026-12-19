@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { EdgeQueueItem } from '@multibiz/shared';
+import type { EdgeQueueItem } from '@zvmail/shared';
 import { createApp } from '../app.js';
 import { createDbClient, type DbClient } from '../db/client.js';
 import type { BuiltOutboundEmail } from '../outbound/mime-builder.js';
@@ -14,7 +14,7 @@ import { SseHub } from '../sse/hub.js';
 import type { EdgeClient } from '../sync/edge-client.js';
 import { SyncManager } from '../sync/sync-manager.js';
 
-describe('Phase 6: Full Multi-Business E2E Flow', () => {
+describe('Phase 6: Full Single-Domain zvmail E2E Flow', () => {
   let db: DbClient;
   let tmpDir: string;
   const masterKey = crypto.randomBytes(32).toString('hex');
@@ -29,13 +29,13 @@ describe('Phase 6: Full Multi-Business E2E Flow', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('executes full cycle: seed 2 businesses -> mock edge pull & ACK -> FTS5 search -> Undo-Send & reply', async () => {
-    // Prepare mock edge emails (1 for Bisnis A with attachment, 1 reply for Bisnis A, 1 for Bisnis B)
+  it('executes full cycle: configure single domain + aliases -> block 2nd domain -> mock edge pull & ACK -> FTS5 search -> Undo-Send & reply', async () => {
+    // Prepare mock edge emails (1 for sales@ with attachment, 1 reply for sales@, 1 for hello@)
     const boundary = '----E2E_BOUNDARY';
     const emlA1 = Buffer.from(
       [
         'From: Alice Client <alice@customer.io>',
-        'To: sales@bisnisa.com',
+        'To: sales@zvmail.example',
         'Subject: Project Kickoff Alpha',
         'Date: Tue, 15 Dec 2026 08:00:00 +0000',
         'Message-ID: <a1@customer.io>',
@@ -46,7 +46,7 @@ describe('Phase 6: Full Multi-Business E2E Flow', () => {
         `--${boundary}`,
         'Content-Type: text/plain; charset=utf-8',
         '',
-        'Hi Bisnis A team, attached is our kickoff spec.',
+        'Hi Sales team, attached is our kickoff spec.',
         `--${boundary}`,
         'Content-Type: text/plain; name="spec.txt"',
         'Content-Disposition: attachment; filename="spec.txt"',
@@ -61,7 +61,7 @@ describe('Phase 6: Full Multi-Business E2E Flow', () => {
     const emlA2Reply = Buffer.from(
       [
         'From: Alice Client <alice@customer.io>',
-        'To: sales@bisnisa.com',
+        'To: sales@zvmail.example',
         'Subject: Re: Project Kickoff Alpha',
         'Date: Tue, 15 Dec 2026 08:30:00 +0000',
         'Message-ID: <a2@customer.io>',
@@ -78,14 +78,14 @@ describe('Phase 6: Full Multi-Business E2E Flow', () => {
     const emlB1 = Buffer.from(
       [
         'From: Bob Buyer <bob@startup.id>',
-        'To: hello@bisnisb.com',
+        'To: hello@zvmail.example',
         'Subject: Enterprise Plan Inquiry',
         'Date: Tue, 15 Dec 2026 09:00:00 +0000',
         'Message-ID: <b1@startup.id>',
         'MIME-Version: 1.0',
         'Content-Type: text/plain; charset=utf-8',
         '',
-        'Hello Bisnis B, interested in enterprise pricing.',
+        'Hello team, interested in enterprise pricing.',
       ].join('\r\n'),
       'utf8',
     );
@@ -96,9 +96,9 @@ describe('Phase 6: Full Multi-Business E2E Flow', () => {
         {
           item: {
             edgeId: 'e2e-1',
-            recipientDomain: 'bisnisa.com',
+            recipientDomain: 'zvmail.example',
             envelopeFrom: 'alice@customer.io',
-            envelopeTo: 'sales@bisnisa.com',
+            envelopeTo: 'sales@zvmail.example',
             subjectPreview: 'Project Kickoff Alpha',
             rfcMessageId: '<a1@customer.io>',
             sizeBytes: emlA1.byteLength,
@@ -113,9 +113,9 @@ describe('Phase 6: Full Multi-Business E2E Flow', () => {
         {
           item: {
             edgeId: 'e2e-2',
-            recipientDomain: 'bisnisa.com',
+            recipientDomain: 'zvmail.example',
             envelopeFrom: 'alice@customer.io',
-            envelopeTo: 'sales@bisnisa.com',
+            envelopeTo: 'sales@zvmail.example',
             subjectPreview: 'Re: Project Kickoff Alpha',
             rfcMessageId: '<a2@customer.io>',
             sizeBytes: emlA2Reply.byteLength,
@@ -130,9 +130,9 @@ describe('Phase 6: Full Multi-Business E2E Flow', () => {
         {
           item: {
             edgeId: 'e2e-3',
-            recipientDomain: 'bisnisb.com',
+            recipientDomain: 'zvmail.example',
             envelopeFrom: 'bob@startup.id',
-            envelopeTo: 'hello@bisnisb.com',
+            envelopeTo: 'hello@zvmail.example',
             subjectPreview: 'Enterprise Plan Inquiry',
             rfcMessageId: '<b1@startup.id>',
             sizeBytes: emlB1.byteLength,
@@ -214,50 +214,52 @@ describe('Phase 6: Full Multi-Business E2E Flow', () => {
       sendQueue,
     });
 
-    // 1. Seed 2 businesses
-    const bizARes = await app.request('/api/businesses', {
-      method: 'POST',
+    // 1. Configure single domain with 2 sender aliases & verify 2nd domain is rejected (409)
+    const domainRes = await app.request('/api/domain', {
+      method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        name: 'Bisnis A',
-        slug: 'bisnis-a',
-        domain: 'bisnisa.com',
+        name: 'zvmail',
+        slug: 'zvmail',
+        domain: 'zvmail.example',
         color: '#2563EB',
         defaultIdentity: {
-          email: 'sales@bisnisa.com',
-          displayName: 'Sales A',
+          email: 'sales@zvmail.example',
+          displayName: 'Sales Team',
           isDefault: true,
         },
         provider: {
           providerType: 'resend',
-          apiKey: 're_biz_a_key',
+          apiKey: 're_zvmail_key',
           dkimSelector: 'resend',
         },
       }),
     });
-    const bizA = (await bizARes.json()) as { id: string; identities: Array<{ id: string }> };
+    expect(domainRes.status).toBe(201);
+    const { domain: primaryDomain } = (await domainRes.json()) as {
+      domain: { id: string; identities: Array<{ id: string }> };
+    };
 
-    const bizBRes = await app.request('/api/businesses', {
+    const secondDomainRes = await app.request('/api/businesses', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        name: 'Bisnis B',
-        slug: 'bisnis-b',
-        domain: 'bisnisb.com',
-        color: '#059669',
-        defaultIdentity: {
-          email: 'hello@bisnisb.com',
-          displayName: 'Hello B',
-          isDefault: true,
-        },
-        provider: {
-          providerType: 'brevo',
-          apiKey: 'xkeysib_biz_b_key',
-          dkimSelector: 'mail',
-        },
+        name: 'Second Domain',
+        domain: 'other.example',
       }),
     });
-    const bizB = (await bizBRes.json()) as { id: string; identities: Array<{ id: string }> };
+    expect(secondDomainRes.status).toBe(409);
+
+    const aliasRes = await app.request(`/api/businesses/${primaryDomain.id}/identities`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'hello@zvmail.example',
+        displayName: 'Hello Team',
+        isDefault: false,
+      }),
+    });
+    expect(aliasRes.status).toBe(201);
 
     // 2. Trigger Sync -> pulls 3 messages into 2 threads & ACKs all 3 on Edge
     const syncRes = await app.request('/api/sync/trigger', { method: 'POST' });
@@ -268,32 +270,24 @@ describe('Phase 6: Full Multi-Business E2E Flow', () => {
     expect(ackedByLocal).toEqual(['e2e-1', 'e2e-2', 'e2e-3']);
     expect(edgeStore.size).toBe(0);
 
-    // 3. Verify Unified Inbox has 2 threads, Scoped Bisnis A has 1 thread with 2 messages
-    const unifiedRes = await app.request('/api/threads?folder=inbox');
-    const unified = (await unifiedRes.json()) as { totalCount: number };
-    expect(unified.totalCount).toBe(2);
-
-    const bizAThreadsRes = await app.request(`/api/threads?businessId=${bizA.id}&folder=inbox`);
-    const bizAThreads = (await bizAThreadsRes.json()) as {
-      items: Array<{ id: string; messageCount: number; hasAttachments: boolean }>;
+    // 3. Verify Inbox has 2 threads under the single domain
+    const inboxRes = await app.request('/api/threads?folder=inbox');
+    const inbox = (await inboxRes.json()) as {
+      totalCount: number;
+      items: Array<{ id: string; subject: string; messageCount: number; hasAttachments: boolean }>;
     };
-    expect(bizAThreads.items).toHaveLength(1);
-    expect(bizAThreads.items[0]?.messageCount).toBe(2);
-    expect(bizAThreads.items[0]?.hasAttachments).toBe(true);
+    expect(inbox.totalCount).toBe(2);
+    const kickoffThread = inbox.items.find((t) => t.subject === 'Project Kickoff Alpha')!;
+    expect(kickoffThread.messageCount).toBe(2);
+    expect(kickoffThread.hasAttachments).toBe(true);
 
-    const bizBThreadsRes = await app.request(`/api/threads?businessId=${bizB.id}&folder=inbox`);
-    const bizBThreads = (await bizBThreadsRes.json()) as {
-      items: Array<{ id: string; messageCount: number }>;
-    };
-    expect(bizBThreads.items).toHaveLength(1);
-
-    // 4. FTS5 search finds Bisnis A thread by attachment filename or body text
+    // 4. FTS5 search finds kickoff thread by attachment & body text
     const searchRes = await app.request('/api/threads?folder=all&q=kickoff+has:attachment');
     const search = (await searchRes.json()) as { totalCount: number };
     expect(search.totalCount).toBe(1);
 
     // 5. Fetch thread detail to get latest message ID for replying
-    const threadDetailRes = await app.request(`/api/threads/${bizAThreads.items[0]!.id}`);
+    const threadDetailRes = await app.request(`/api/threads/${kickoffThread.id}`);
     const threadDetail = (await threadDetailRes.json()) as {
       id: string;
       messages: Array<{ id: string; rfcMessageId: string }>;
@@ -305,8 +299,8 @@ describe('Phase 6: Full Multi-Business E2E Flow', () => {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        businessId: bizA.id,
-        identityId: bizA.identities[0]!.id,
+        businessId: primaryDomain.id,
+        identityId: primaryDomain.identities[0]!.id,
         threadId: threadDetail.id,
         replyToMessageId: latestMsg.id,
         to: [{ address: 'alice@customer.io' }],
@@ -328,8 +322,8 @@ describe('Phase 6: Full Multi-Business E2E Flow', () => {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        businessId: bizA.id,
-        identityId: bizA.identities[0]!.id,
+        businessId: primaryDomain.id,
+        identityId: primaryDomain.identities[0]!.id,
         threadId: threadDetail.id,
         replyToMessageId: latestMsg.id,
         to: [{ address: 'alice@customer.io' }],
@@ -343,7 +337,7 @@ describe('Phase 6: Full Multi-Business E2E Flow', () => {
     await sendQueue.processDueItems(new Date(Date.now() + 1_000).toISOString());
 
     expect(sentEmails).toHaveLength(1);
-    expect(sentEmails[0]?.messageId).toMatch(/@bisnisa\.com>$/);
+    expect(sentEmails[0]?.messageId).toMatch(/@zvmail\.example>$/);
     expect(sentEmails[0]?.inReplyTo).toBe('<a2@customer.io>');
     expect(sentEmails[0]?.references).toContain('<a1@customer.io>');
     expect(sentEmails[0]?.references).toContain('<a2@customer.io>');

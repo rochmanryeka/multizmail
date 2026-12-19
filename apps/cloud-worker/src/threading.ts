@@ -1,4 +1,4 @@
-import type { EmailAddress, MailFolder } from '@multibiz/shared';
+import type { EmailAddress, MailFolder } from '@zvmail/shared';
 
 export function normalizeSubject(subject: string): string {
   let s = subject.trim();

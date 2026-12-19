@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { EmailAddress, MailFolder } from '@multibiz/shared';
+import type { EmailAddress, MailFolder } from '@zvmail/shared';
 import type { DbClient } from '../db/client.js';
 
 export interface ThreadResolutionInput {

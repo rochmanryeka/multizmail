@@ -5,8 +5,9 @@ import {
   sanitizeMimeType,
   type AuthResults,
   type EmailAddress,
-} from '@multibiz/shared';
+} from '@zvmail/shared';
 import { deleteBlob, putBlob } from './blobs.js';
+import { ensureConfiguredDomainD1 } from './domain-config.js';
 import {
   cleanMessageId,
   recalculateThreadStatsD1,
@@ -99,6 +100,8 @@ export async function handleCloudInboundEmail(
   message: IncomingEmailMessage,
   env: CloudEnv,
 ): Promise<{ status: 'imported' | 'duplicate' | 'rejected'; messageId: string; threadId: string }> {
+  await ensureConfiguredDomainD1(env);
+
   if (typeof message.rawSize === 'number' && message.rawSize > MAX_INBOUND_EMAIL_BYTES) {
     message.setReject('Message exceeds maximum allowed size (20 MB)');
     return { status: 'rejected', messageId: '', threadId: '' };

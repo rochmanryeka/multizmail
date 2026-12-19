@@ -31,7 +31,7 @@ import type {
   MessageDTO,
   OriginalMessageDTO,
   ThreadDetailDTO,
-} from '@multibiz/shared';
+} from '@zvmail/shared';
 import { api } from '../../lib/api.js';
 import {
   formatBytes,
@@ -389,13 +389,6 @@ export function ThreadView(props: ThreadViewProps) {
               )}
             </button>
           )}
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--hairline)] bg-[var(--surface-shell)] px-3 py-1 text-[12px] font-medium text-[var(--ink-secondary)]">
-            <span
-              className="h-2 w-2 rounded-full"
-              style={{ backgroundColor: thread.businessColor }}
-            />
-            {thread.businessName}
-          </span>
         </div>
       </div>
 
@@ -441,7 +434,7 @@ export function ThreadView(props: ThreadViewProps) {
                       className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[13px] font-semibold text-white"
                       style={{
                         backgroundColor:
-                          msg.direction === 'outbound' ? thread.businessColor : '#5f6368',
+                          msg.direction === 'outbound' ? 'var(--accent)' : '#5f6368',
                       }}
                     >
                       {getInitials(msg.from.name || msg.from.address)}

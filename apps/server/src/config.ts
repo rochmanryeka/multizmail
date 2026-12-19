@@ -19,6 +19,9 @@ const envSchema = z.object({
   EDGE_SYNC_TOKEN: z.string().trim().optional().default(''),
   EDGE_WEBHOOK_SECRET: z.string().trim().optional().default(''),
   LOCAL_AUTH_TOKEN: z.string().trim().optional().default(''),
+  MAIL_DOMAIN: z.string().trim().optional().default(''),
+  MAIL_NAME: z.string().trim().optional().default(''),
+  MAIL_DEFAULT_EMAIL: z.string().trim().optional().default(''),
   SYNC_INTERVAL_MS: z.coerce.number().int().min(5000).default(45000),
   MAX_OUTBOUND_ATTACHMENT_MB: z.coerce.number().min(1).max(25).default(15),
 });

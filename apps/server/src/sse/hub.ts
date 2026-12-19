@@ -1,4 +1,4 @@
-import type { SseEventType } from '@multibiz/shared';
+import type { SseEventType } from '@zvmail/shared';
 
 export interface SseClient {
   id: string;
