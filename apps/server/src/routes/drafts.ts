@@ -9,7 +9,7 @@ import {
   type AttachmentDTO,
   type DraftDTO,
   type EmailAddress,
-} from '@multibiz/shared';
+} from '@zvmail/shared';
 import type { DbClient } from '../db/client.js';
 import type { OutboundSendQueue } from '../outbound/send-queue.js';
 import { sanitizeFilename } from '../sync/mime-ingest.js';

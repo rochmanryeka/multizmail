@@ -1,5 +1,5 @@
 import dns from 'node:dns/promises';
-import { dkimSelectorSchema, type DnsCheckResult } from '@multibiz/shared';
+import { dkimSelectorSchema, type DnsCheckResult } from '@zvmail/shared';
 
 export interface DnsResolverLike {
   resolveMx(hostname: string): Promise<Array<{ exchange: string; priority: number }>>;

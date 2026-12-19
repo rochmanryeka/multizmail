@@ -1,4 +1,4 @@
-import { validateSafeHttpsUrl, type EdgePushWebhookPayload } from '@multibiz/shared';
+import { validateSafeHttpsUrl, type EdgePushWebhookPayload } from '@zvmail/shared';
 import type { Env } from './types.js';
 
 const encoder = new TextEncoder();

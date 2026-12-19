@@ -21,7 +21,7 @@ import {
   type MailFolder,
   type StorageMode,
   type UpsertDriveSyncConfigInput,
-} from '@multibiz/shared';
+} from '@zvmail/shared';
 import {
   decodeBase64ToBytes,
   deleteBlob,
@@ -225,7 +225,7 @@ export async function getDriveSyncSummary(env: CloudEnv): Promise<DriveSyncConfi
       configured: false,
       enabled: false,
       webhookUrl: '',
-      rootFolderName: 'MultiZmail Archive',
+      rootFolderName: 'zvmail Archive',
       syncInbound: true,
       syncOutbound: true,
       hasSecret: false,
@@ -499,7 +499,7 @@ function synthesizeOutboundEml(msg: {
   const toList = safeJson<EmailAddress[]>(msg.to_json, []);
   const ccList = safeJson<EmailAddress[]>(msg.cc_json, []);
   const refs = safeJson<string[]>(msg.references_json, []);
-  const boundary = `----MultiZmail_${crypto.randomUUID().replace(/-/g, '')}`;
+  const boundary = `----zvmail_${crypto.randomUUID().replace(/-/g, '')}`;
 
   const headers: string[] = [
     `From: ${formatAddr({ name: msg.from_name || undefined, address: msg.from_address })}`,

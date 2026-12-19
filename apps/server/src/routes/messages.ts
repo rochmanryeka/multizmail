@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Hono } from 'hono';
-import type { AuthResults, OriginalMessageDTO } from '@multibiz/shared';
+import type { AuthResults, OriginalMessageDTO } from '@zvmail/shared';
 import type { DbClient } from '../db/client.js';
 import { sanitizeFilename } from '../sync/mime-ingest.js';
 

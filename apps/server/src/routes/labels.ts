@@ -6,7 +6,7 @@ import {
   updateLabelSchema,
   type ContactDTO,
   type LabelDTO,
-} from '@multibiz/shared';
+} from '@zvmail/shared';
 import type { DbClient } from '../db/client.js';
 
 export function createLabelAndContactRoutes(db: DbClient): Hono {

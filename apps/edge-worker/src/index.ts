@@ -3,7 +3,7 @@ import type {
   EdgeAckResponse,
   EdgePendingResponse,
   EdgeQueueItem,
-} from '@multibiz/shared';
+} from '@zvmail/shared';
 import { verifyBearerAuth } from './auth.js';
 import {
   insertRawChunksD1,

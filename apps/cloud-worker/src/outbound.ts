@@ -4,7 +4,7 @@ import {
   validateSafeHttpsUrl,
   type CustomHttpPayloadFormat,
   type EmailAddress,
-} from '@multibiz/shared';
+} from '@zvmail/shared';
 import { encodeBytesToBase64 } from './blobs.js';
 import type { DecryptedCloudProviderConfig } from './types.js';
 

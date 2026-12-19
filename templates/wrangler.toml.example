@@ -1,4 +1,4 @@
-name = "multibiz-edge-mail-worker"
+name = "zvmail-edge"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"]
@@ -14,13 +14,13 @@ STORAGE_MODE = "d1_only"
 
 [[d1_databases]]
 binding = "EDGE_DB"
-database_name = "multibiz-edge-queue"
+database_name = "zvmail-edge-queue"
 database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 
 # Uncomment blok di bawah jika menggunakan STORAGE_MODE = "r2"
 # [[r2_buckets]]
 # binding = "MAIL_BUCKET"
-# bucket_name = "multibiz-edge-raw-mail"
+# bucket_name = "zvmail-edge-raw-mail"
 
 # Wajib diset via CLI (JANGAN tulis rahasia di file ini):
 # wrangler secret put EDGE_SYNC_TOKEN

@@ -474,7 +474,7 @@ export const upsertDriveSyncConfigSchema = z.object({
     .min(1)
     .max(80)
     .regex(/^[^/\\:*?"<>|]+$/, 'Folder name cannot contain path characters')
-    .default('MultiZmail Archive'),
+    .default('zvmail Archive'),
   syncInbound: z.boolean().default(true),
   syncOutbound: z.boolean().default(true),
 });

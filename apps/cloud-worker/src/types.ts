@@ -1,4 +1,4 @@
-import type { CustomHttpPayloadFormat, StorageMode } from '@multibiz/shared';
+import type { CustomHttpPayloadFormat, StorageMode } from '@zvmail/shared';
 
 export const SYSTEM_UNASSIGNED_BUSINESS_ID = 'biz_system_unassigned';
 
@@ -8,6 +8,10 @@ export interface CloudEnv {
   MAIL_BUCKET?: R2Bucket;
   STORAGE_MODE?: StorageMode;
   MAX_OUTBOUND_ATTACHMENT_MB?: string;
+  /** Optional single-domain bootstrap configuration */
+  MAIL_DOMAIN?: string;
+  MAIL_NAME?: string;
+  MAIL_DEFAULT_EMAIL?: string;
   APP_MASTER_KEY: string;
   ADMIN_PASSWORD: string;
   SESSION_SECRET?: string;

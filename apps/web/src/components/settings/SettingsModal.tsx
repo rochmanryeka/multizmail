@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  Building2,
+  AtSign,
   CheckCircle2,
   Copy,
   Database,
@@ -33,18 +33,18 @@ import {
   type StorageUsageDTO,
   type SyncStatusDTO,
   type UpsertProviderInput,
-} from '@multibiz/shared';
+} from '@zvmail/shared';
 import { api } from '../../lib/api.js';
 import { formatBytes, formatRelativeTime } from '../../lib/format.js';
 import { ConfirmDialog } from '../ui/ConfirmDialog.js';
 
-export type SettingsTab = 'businesses' | 'providers' | 'dns' | 'drive' | 'sync';
+export type SettingsTab = 'domain' | 'providers' | 'dns' | 'drive' | 'sync';
 
 interface SettingsModalProps {
   open: boolean;
   initialTab?: SettingsTab;
   onClose: () => void;
-  businesses: BusinessDTO[];
+  primaryDomain: BusinessDTO | null;
   syncStatus: SyncStatusDTO | undefined;
   storageUsage: StorageUsageDTO | undefined;
   storageLoading?: boolean;
@@ -54,14 +54,12 @@ interface SettingsModalProps {
   onTriggerSync: () => void;
 }
 
-const BIZ_COLORS = ['#2563EB', '#059669', '#7C3AED', '#D97706', '#DC2626', '#0891B2'];
-
 export function SettingsModal(props: SettingsModalProps) {
   const {
     open,
     initialTab,
     onClose,
-    businesses,
+    primaryDomain,
     syncStatus,
     storageUsage,
     storageLoading,
@@ -70,29 +68,26 @@ export function SettingsModal(props: SettingsModalProps) {
     onRefreshStorage,
     onTriggerSync,
   } = props;
-  const [tab, setTab] = useState<SettingsTab>(initialTab ?? 'businesses');
+  const [tab, setTab] = useState<SettingsTab>(initialTab ?? 'domain');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Add business form
+  // Initial single-domain setup form
   const [bizName, setBizName] = useState('');
   const [bizDomain, setBizDomain] = useState('');
-  const [bizColor, setBizColor] = useState(BIZ_COLORS[0]!);
   const [bizEmail, setBizEmail] = useState('');
   const [bizDisplayName, setBizDisplayName] = useState('');
   const [bizSignature, setBizSignature] = useState('');
 
-  // Add identity form
-  const [newIdBizId, setNewIdBizId] = useState('');
+  // Add identity / alias form
   const [newIdEmail, setNewIdEmail] = useState('');
   const [newIdName, setNewIdName] = useState('');
   const [newIdSig, setNewIdSig] = useState('');
 
-  // Edit existing business state
-  const [editingBizId, setEditingBizId] = useState<string | null>(null);
+  // Edit existing domain state
+  const [editingDomain, setEditingDomain] = useState(false);
   const [editBizName, setEditBizName] = useState('');
   const [editBizDomain, setEditBizDomain] = useState('');
-  const [editBizColor, setEditBizColor] = useState(BIZ_COLORS[0]!);
   const [savingEditBiz, setSavingEditBiz] = useState(false);
 
   // Edit existing identity state
@@ -114,9 +109,7 @@ export function SettingsModal(props: SettingsModalProps) {
   const [confirmBusy, setConfirmBusy] = useState(false);
 
   // Provider form
-  const userBusinesses = businesses.filter((b) => !b.isSystem);
-  const [provBizId, setProvBizId] = useState(userBusinesses[0]?.id ?? '');
-  const [provType, setProvType] = useState<ProviderType>(appMode === 'cloud' ? 'brevo' : 'brevo');
+  const [provType, setProvType] = useState<ProviderType>('brevo');
   const [smtpHost, setSmtpHost] = useState('smtp-relay.brevo.com');
   const [smtpPort, setSmtpPort] = useState(587);
   const [smtpSecure, setSmtpSecure] = useState(false);
@@ -133,7 +126,6 @@ export function SettingsModal(props: SettingsModalProps) {
   const [testingProv, setTestingProv] = useState(false);
 
   // DNS checker
-  const [dnsBizId, setDnsBizId] = useState(userBusinesses[0]?.id ?? '');
   const [dnsSelector, setDnsSelector] = useState('default');
   const [dnsResult, setDnsResult] = useState<DnsCheckResult | null>(null);
   const [checkingDns, setCheckingDns] = useState(false);
@@ -143,7 +135,7 @@ export function SettingsModal(props: SettingsModalProps) {
   const [driveEnabled, setDriveEnabled] = useState(true);
   const [driveWebhookUrl, setDriveWebhookUrl] = useState('');
   const [driveSecret, setDriveSecret] = useState('');
-  const [driveRootFolder, setDriveRootFolder] = useState('MultiZmail Archive');
+  const [driveRootFolder, setDriveRootFolder] = useState('zvmail Archive');
   const [driveSyncInbound, setDriveSyncInbound] = useState(true);
   const [driveSyncOutbound, setDriveSyncOutbound] = useState(true);
   const [driveBusy, setDriveBusy] = useState(false);
@@ -210,7 +202,7 @@ export function SettingsModal(props: SettingsModalProps) {
         setDriveSummary(res);
         setDriveEnabled(res.configured ? res.enabled : true);
         setDriveWebhookUrl(res.webhookUrl);
-        setDriveRootFolder(res.rootFolderName || 'MultiZmail Archive');
+        setDriveRootFolder(res.rootFolderName || 'zvmail Archive');
         setDriveSyncInbound(res.syncInbound);
         setDriveSyncOutbound(res.syncOutbound);
       })
@@ -224,8 +216,7 @@ export function SettingsModal(props: SettingsModalProps) {
 
   if (!open) return null;
 
-  const effectiveProvBizId = provBizId || userBusinesses[0]?.id || '';
-  const effectiveDnsBizId = dnsBizId || userBusinesses[0]?.id || '';
+  const primaryDomainId = primaryDomain?.id ?? '';
 
   const showStatus = (msg: string) => {
     setErrorMsg(null);
@@ -236,18 +227,19 @@ export function SettingsModal(props: SettingsModalProps) {
     setErrorMsg(err instanceof Error ? err.message : 'Operation failed');
   };
 
-  const handleCreateBusiness = async (e: React.FormEvent) => {
+  const handleConfigureDomain = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
       const domain = bizDomain.trim().toLowerCase();
-      const email = bizEmail.trim().toLowerCase() || `founder@${domain}`;
-      await api.createBusiness({
-        name: bizName.trim(),
+      const name = bizName.trim() || domain;
+      const email = bizEmail.trim().toLowerCase() || `hello@${domain}`;
+      await api.saveDomain({
+        name,
         domain,
-        color: bizColor,
+        color: '#2563EB',
         defaultIdentity: {
           email,
-          displayName: bizDisplayName.trim() || bizName.trim(),
+          displayName: bizDisplayName.trim() || name,
           signatureHtml: bizSignature.trim()
             ? `<p>${escapeHtmlText(bizSignature.trim()).replace(/\n/g, '<br/>')}</p>`
             : '',
@@ -261,7 +253,7 @@ export function SettingsModal(props: SettingsModalProps) {
       setBizDisplayName('');
       setBizSignature('');
       onRefreshData();
-      showStatus(`Business "${bizName.trim()}" created.`);
+      showStatus(`Domain "${domain}" configured.`);
     } catch (err) {
       showError(err);
     }
@@ -269,9 +261,9 @@ export function SettingsModal(props: SettingsModalProps) {
 
   const handleAddIdentity = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newIdBizId) return;
+    if (!primaryDomainId) return;
     try {
-      await api.createIdentity(newIdBizId, {
+      await api.createIdentity(primaryDomainId, {
         email: newIdEmail.trim(),
         displayName: newIdName.trim(),
         signatureHtml: newIdSig.trim()
@@ -290,15 +282,14 @@ export function SettingsModal(props: SettingsModalProps) {
     }
   };
 
-  const startEditBusiness = (biz: BusinessDTO) => {
-    setEditingBizId(biz.id);
+  const startEditDomain = (biz: BusinessDTO) => {
+    setEditingDomain(true);
     setEditBizName(biz.name);
     setEditBizDomain(biz.domain);
-    setEditBizColor(biz.color);
     setEditingIdId(null);
   };
 
-  const handleSaveEditBusiness = async (e: React.FormEvent, bizId: string) => {
+  const handleSaveEditDomain = async (e: React.FormEvent, bizId: string) => {
     e.preventDefault();
     if (!editBizName.trim() || !editBizDomain.trim()) return;
     setSavingEditBiz(true);
@@ -306,11 +297,10 @@ export function SettingsModal(props: SettingsModalProps) {
       await api.updateBusiness(bizId, {
         name: editBizName.trim(),
         domain: editBizDomain.trim().toLowerCase(),
-        color: editBizColor,
       });
-      setEditingBizId(null);
+      setEditingDomain(false);
       onRefreshData();
-      showStatus('Business updated.');
+      showStatus('Domain settings updated.');
     } catch (err) {
       showError(err);
     } finally {
@@ -324,7 +314,7 @@ export function SettingsModal(props: SettingsModalProps) {
     setEditIdReplyTo(identity.replyTo ?? '');
     setEditIdSig(identity.signatureText || '');
     setEditIdDefault(identity.isDefault);
-    setEditingBizId(null);
+    setEditingDomain(false);
   };
 
   const handleSaveEditIdentity = async (e: React.FormEvent, id: string) => {
@@ -354,7 +344,7 @@ export function SettingsModal(props: SettingsModalProps) {
 
   const handleSaveProvider = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!effectiveProvBizId) return;
+    if (!primaryDomainId) return;
     try {
       let payload: UpsertProviderInput;
       if (provType === 'smtp') {
@@ -396,7 +386,7 @@ export function SettingsModal(props: SettingsModalProps) {
           dkimSelector: dkimSelector.trim() || 'default',
         };
       }
-      await api.upsertProvider(effectiveProvBizId, payload);
+      await api.upsertProvider(primaryDomainId, payload);
       setSmtpPass('');
       setApiKey('');
       onRefreshData();
@@ -407,11 +397,11 @@ export function SettingsModal(props: SettingsModalProps) {
   };
 
   const handleTestProvider = async () => {
-    if (!effectiveProvBizId) return;
+    if (!primaryDomainId) return;
     setTestingProv(true);
     try {
       const res = await api.testProvider(
-        effectiveProvBizId,
+        primaryDomainId,
         testEmail.trim() || undefined,
       );
       onRefreshData();
@@ -424,10 +414,10 @@ export function SettingsModal(props: SettingsModalProps) {
   };
 
   const handleCheckDns = async () => {
-    if (!effectiveDnsBizId) return;
+    if (!primaryDomainId) return;
     setCheckingDns(true);
     try {
-      const res = await api.checkDns(effectiveDnsBizId, dnsSelector.trim() || undefined);
+      const res = await api.checkDns(primaryDomainId, dnsSelector.trim() || undefined);
       setDnsResult(res);
       setErrorMsg(null);
     } catch (err) {
@@ -459,7 +449,7 @@ export function SettingsModal(props: SettingsModalProps) {
         enabled: driveEnabled,
         webhookUrl: driveWebhookUrl.trim(),
         secretToken: driveSecret.trim() || undefined,
-        rootFolderName: driveRootFolder.trim() || 'MultiZmail Archive',
+        rootFolderName: driveRootFolder.trim() || 'zvmail Archive',
         syncInbound: driveSyncInbound,
         syncOutbound: driveSyncOutbound,
       });
@@ -525,7 +515,7 @@ export function SettingsModal(props: SettingsModalProps) {
       const fresh = await api.getDriveSync();
       setDriveSummary(fresh);
       showStatus(
-        `Metadata backed up to Drive (${res.businessesCount} business(es), ${res.identitiesCount} identity(ies), ${res.labelsCount} label(s), ${res.threadsCount} thread state(s)).`,
+        `Metadata backed up to Drive (${res.identitiesCount} identity(ies), ${res.labelsCount} label(s), ${res.threadsCount} thread state(s)).`,
       );
     } catch (err) {
       showError(err);
@@ -748,7 +738,7 @@ export function SettingsModal(props: SettingsModalProps) {
   const handleRestoreFromDrive = () => {
     setConfirmModal({
       title: 'Restore archive from Google Drive?',
-      description: `Restore missing emails, attachments, businesses, labels, and folder/star states in safe chunks (${restoreChunkSize} emails/chunk). Existing emails will not be duplicated or deleted.`,
+      description: `Restore missing emails, attachments, domain config, labels, and folder/star states in safe chunks (${restoreChunkSize} emails/chunk). Existing emails will not be duplicated or deleted.`,
       confirmLabel: 'Start restore',
       variant: 'default',
       onConfirm: () => {
@@ -761,7 +751,7 @@ export function SettingsModal(props: SettingsModalProps) {
     setConfirmModal({
       title: 'Disconnect Google Drive Sync?',
       description:
-        'MultiZmail will stop archiving new messages to Google Drive. Existing archived files in your Drive will remain intact.',
+        'zvmail will stop archiving new messages to Google Drive. Existing archived files in your Drive will remain intact.',
       confirmLabel: 'Disconnect',
       variant: 'danger',
       onConfirm: async () => {
@@ -797,7 +787,7 @@ export function SettingsModal(props: SettingsModalProps) {
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[var(--hairline)] px-5 py-3.5">
           <h2 className="text-[15px] font-semibold text-[var(--ink-primary)]">
-            Workspace Settings & Deliverability
+            zvmail Settings & Deliverability
           </h2>
           <button
             type="button"
@@ -812,8 +802,8 @@ export function SettingsModal(props: SettingsModalProps) {
         <div className="flex gap-1 border-b border-[var(--hairline)] bg-[var(--surface-sidebar)] px-5 pt-2">
           {(
             [
-              ['businesses', 'Businesses & Identities', Building2],
-              ['providers', 'Outbound Providers', Send],
+              ['domain', 'Domain & Identities', AtSign],
+              ['providers', 'Outbound Provider', Send],
               ['dns', 'DNS & Deliverability', Globe],
               ...(appMode === 'cloud'
                 ? ([['drive', 'Google Drive', HardDrive]] as const)
@@ -856,489 +846,425 @@ export function SettingsModal(props: SettingsModalProps) {
 
         {/* Tab Body */}
         <div className="flex-1 overflow-y-auto p-5">
-          {/* TAB 1: BUSINESSES & IDENTITIES */}
-          {tab === 'businesses' && (
+          {/* TAB 1: SINGLE DOMAIN & IDENTITIES */}
+          {tab === 'domain' && (
             <div className="space-y-6">
-              {/* Existing businesses */}
-              <div>
-                <h3 className="mb-3 text-[13px] font-semibold text-[var(--ink-primary)]">
-                  Configured Businesses ({userBusinesses.length})
-                </h3>
-                {userBusinesses.length === 0 ? (
-                  <p className="rounded-md border border-dashed border-[var(--hairline)] p-4 text-[13px] text-[var(--ink-muted)]">
-                    No business domains configured yet. Add your first business below to start
-                    receiving and sending email.
-                  </p>
-                ) : (
-                  <div className="divide-y divide-[var(--hairline)] rounded-md border border-[var(--hairline)]">
-                    {userBusinesses.map((biz) => {
-                      const isEditingBiz = editingBizId === biz.id;
-                      return (
-                        <div key={biz.id} className="p-3.5">
-                          {isEditingBiz ? (
-                            <form
-                              onSubmit={(e) => void handleSaveEditBusiness(e, biz.id)}
-                              className="space-y-2.5 rounded-lg border border-[var(--hairline)] bg-[var(--surface-sidebar)] p-3"
+              {!primaryDomain ? (
+                <form onSubmit={(e) => void handleConfigureDomain(e)} className="space-y-3">
+                  <div>
+                    <h3 className="text-[13px] font-semibold text-[var(--ink-primary)]">
+                      Configure Your Domain
+                    </h3>
+                    <p className="mt-0.5 text-[12px] text-[var(--ink-muted)]">
+                      Set up the single custom domain for zvmail. You can add unlimited sender
+                      aliases (like hello@, sales@, support@) after saving.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
+                        Workspace / Brand Name
+                      </label>
+                      <input
+                        required
+                        value={bizName}
+                        onChange={(e) => setBizName(e.target.value)}
+                        placeholder="zvmail"
+                        className={inputCls}
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
+                        Domain
+                      </label>
+                      <input
+                        required
+                        value={bizDomain}
+                        onChange={(e) => setBizDomain(e.target.value)}
+                        placeholder="yourdomain.com"
+                        className={inputCls}
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
+                        Default Sender Email
+                      </label>
+                      <input
+                        type="email"
+                        value={bizEmail}
+                        onChange={(e) => setBizEmail(e.target.value)}
+                        placeholder={bizDomain ? `hello@${bizDomain.trim().toLowerCase()}` : 'hello@yourdomain.com'}
+                        className={inputCls}
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
+                        Display Name
+                      </label>
+                      <input
+                        value={bizDisplayName}
+                        onChange={(e) => setBizDisplayName(e.target.value)}
+                        placeholder="Your Name"
+                        className={inputCls}
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
+                      Default Signature (plain text / line breaks)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={bizSignature}
+                      onChange={(e) => setBizSignature(e.target.value)}
+                      placeholder="Best regards,&#10;Your Name"
+                      className="w-full rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] p-2 text-[13px] text-[var(--ink-primary)] outline-none focus:border-[var(--accent)]"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--accent-hover)] cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Save Domain Configuration</span>
+                  </button>
+                </form>
+              ) : (
+                <>
+                  {/* Configured Domain Card */}
+                  <div>
+                    <h3 className="mb-3 text-[13px] font-semibold text-[var(--ink-primary)]">
+                      Domain Configuration
+                    </h3>
+                    <div className="rounded-md border border-[var(--hairline)] p-3.5">
+                      {editingDomain ? (
+                        <form
+                          onSubmit={(e) => void handleSaveEditDomain(e, primaryDomain.id)}
+                          className="space-y-2.5 rounded-lg border border-[var(--hairline)] bg-[var(--surface-sidebar)] p-3"
+                        >
+                          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                            <div>
+                              <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
+                                Workspace / Brand Name
+                              </label>
+                              <input
+                                required
+                                value={editBizName}
+                                onChange={(e) => setEditBizName(e.target.value)}
+                                className={inputCls}
+                              />
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
+                                Domain
+                              </label>
+                              <input
+                                required
+                                value={editBizDomain}
+                                onChange={(e) => setEditBizDomain(e.target.value)}
+                                className={inputCls}
+                              />
+                            </div>
+                          </div>
+                          <div className="flex items-center justify-end gap-1.5 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => setEditingDomain(false)}
+                              className="rounded-md border border-[var(--hairline)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-elevated)] cursor-pointer"
                             >
-                              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                                <div>
-                                  <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
-                                    Business Name
-                                  </label>
-                                  <input
-                                    required
-                                    value={editBizName}
-                                    onChange={(e) => setEditBizName(e.target.value)}
-                                    className={inputCls}
-                                  />
+                              Cancel
+                            </button>
+                            <button
+                              type="submit"
+                              disabled={savingEditBiz}
+                              className="rounded-md bg-[var(--accent)] px-3 py-1 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
+                            >
+                              {savingEditBiz ? 'Saving...' : 'Save'}
+                            </button>
+                          </div>
+                        </form>
+                      ) : (
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-2.5">
+                            <Globe className="h-4 w-4 text-[var(--accent)]" />
+                            <span className="text-[13px] font-semibold text-[var(--ink-primary)]">
+                              {primaryDomain.name}
+                            </span>
+                            <span className="rounded bg-[var(--surface-elevated)] px-2 py-0.5 font-mono text-[12px] text-[var(--ink-secondary)]">
+                              {primaryDomain.domain}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => startEditDomain(primaryDomain)}
+                              className="rounded p-1 text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)] cursor-pointer"
+                              title="Edit domain settings"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setConfirmModal({
+                                  title: `Reset domain "${primaryDomain.domain}"?`,
+                                  description:
+                                    'This removes the configured domain, sender identities, outbound provider config, and all threads stored under this domain.',
+                                  confirmLabel: 'Reset domain',
+                                  variant: 'danger',
+                                  onConfirm: async () => {
+                                    await api.deleteBusiness(primaryDomain.id);
+                                    onRefreshData();
+                                    showStatus(`Reset domain ${primaryDomain.domain}`);
+                                  },
+                                })
+                              }
+                              className="rounded p-1 text-[var(--ink-muted)] hover:bg-red-500/10 hover:text-red-500 cursor-pointer"
+                              title="Reset domain"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Sender Identities for this domain */}
+                      <div className="mt-3 space-y-1.5 border-t border-[var(--hairline)] pt-3">
+                        <div className="mb-1.5 text-[11px] font-medium uppercase tracking-wider text-[var(--ink-muted)]">
+                          Sender Identities & Aliases ({primaryDomain.identities.length})
+                        </div>
+                        {primaryDomain.identities.map((id) => {
+                          const isEditingId = editingIdId === id.id;
+                          if (isEditingId) {
+                            return (
+                              <form
+                                key={id.id}
+                                onSubmit={(e) => void handleSaveEditIdentity(e, id.id)}
+                                className="space-y-2 rounded-lg border border-[var(--hairline)] bg-[var(--surface-sidebar)] p-2.5 text-[12px]"
+                              >
+                                <div className="font-mono text-[11px] text-[var(--ink-muted)]">
+                                  Editing &lt;{id.email}&gt;
                                 </div>
-                                <div>
-                                  <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
-                                    Primary Domain
-                                  </label>
-                                  <input
-                                    required
-                                    value={editBizDomain}
-                                    onChange={(e) => setEditBizDomain(e.target.value)}
-                                    className={inputCls}
-                                  />
-                                </div>
-                              </div>
-                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                                <div className="flex items-center gap-2">
-                                  <span className="text-[11px] font-medium text-[var(--ink-muted)]">
-                                    Color:
-                                  </span>
-                                  <div className="flex gap-1.5">
-                                    {BIZ_COLORS.map((c) => (
-                                      <button
-                                        key={c}
-                                        type="button"
-                                        onClick={() => setEditBizColor(c)}
-                                        className={`h-4 w-4 rounded-full cursor-pointer ${
-                                          editBizColor === c
-                                            ? 'ring-2 ring-[var(--ink-primary)] ring-offset-1'
-                                            : ''
-                                        }`}
-                                        style={{ backgroundColor: c }}
-                                      />
-                                    ))}
+                                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                  <div>
+                                    <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
+                                      Display Name
+                                    </label>
+                                    <input
+                                      required
+                                      value={editIdName}
+                                      onChange={(e) => setEditIdName(e.target.value)}
+                                      className={inputCls}
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
+                                      Reply-To (optional)
+                                    </label>
+                                    <input
+                                      type="email"
+                                      value={editIdReplyTo}
+                                      onChange={(e) => setEditIdReplyTo(e.target.value)}
+                                      placeholder={`support@${primaryDomain.domain}`}
+                                      className={inputCls}
+                                    />
                                   </div>
                                 </div>
-                                <div className="flex items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => setEditingBizId(null)}
-                                    className="rounded-md border border-[var(--hairline)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-elevated)] cursor-pointer"
-                                  >
-                                    Cancel
-                                  </button>
-                                  <button
-                                    type="submit"
-                                    disabled={savingEditBiz}
-                                    className="rounded-md bg-[var(--accent)] px-3 py-1 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
-                                  >
-                                    {savingEditBiz ? 'Saving...' : 'Save'}
-                                  </button>
+                                <div>
+                                  <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
+                                    Signature (plain text / line breaks)
+                                  </label>
+                                  <textarea
+                                    rows={2}
+                                    value={editIdSig}
+                                    onChange={(e) => setEditIdSig(e.target.value)}
+                                    placeholder="Best regards,&#10;Your Name"
+                                    className="w-full rounded-md border border-[var(--hairline)] bg-[var(--surface-canvas)] p-2 text-[12px] text-[var(--ink-primary)] outline-none focus:border-[var(--accent)]"
+                                  />
                                 </div>
-                              </div>
-                            </form>
-                          ) : (
-                            <div className="flex items-center justify-between">
-                              <div className="flex items-center gap-2">
-                                <span
-                                  className="h-2.5 w-2.5 rounded-full"
-                                  style={{ backgroundColor: biz.color }}
-                                />
-                                <span className="text-[13px] font-semibold text-[var(--ink-primary)]">
-                                  {biz.name}
-                                </span>
-                                <span className="font-mono text-[12px] text-[var(--ink-muted)]">
-                                  {biz.domain}
-                                </span>
-                              </div>
-                              <div className="flex items-center gap-1">
+                                <div className="flex items-center justify-between pt-0.5">
+                                  <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--ink-secondary)] cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={editIdDefault}
+                                      onChange={(e) => setEditIdDefault(e.target.checked)}
+                                      className="h-3.5 w-3.5 accent-[var(--accent)]"
+                                    />
+                                    <span>Default sender</span>
+                                  </label>
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingIdId(null)}
+                                      className="rounded-md border border-[var(--hairline)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-elevated)] cursor-pointer"
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="submit"
+                                      disabled={savingEditId}
+                                      className="rounded-md bg-[var(--accent)] px-3 py-1 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
+                                    >
+                                      {savingEditId ? 'Saving...' : 'Save'}
+                                    </button>
+                                  </div>
+                                </div>
+                              </form>
+                            );
+                          }
+
+                          return (
+                            <div
+                              key={id.id}
+                              className="flex items-center justify-between gap-2 text-[12px] text-[var(--ink-secondary)]"
+                            >
+                              <span className="min-w-0 truncate">
+                                <span className="font-medium text-[var(--ink-primary)]">
+                                  {id.displayName}
+                                </span>{' '}
+                                &lt;{id.email}&gt;
+                                {id.isDefault && (
+                                  <span className="ml-1.5 rounded bg-[var(--surface-elevated)] px-1.5 py-0.5 text-[10px]">
+                                    Default
+                                  </span>
+                                )}
+                                {id.replyTo && (
+                                  <span className="ml-1.5 text-[11px] text-[var(--ink-muted)]">
+                                    · Reply-To: {id.replyTo}
+                                  </span>
+                                )}
+                              </span>
+                              <div className="flex shrink-0 items-center gap-2">
                                 <button
                                   type="button"
-                                  onClick={() => startEditBusiness(biz)}
-                                  className="rounded p-1 text-[var(--ink-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                  title="Edit business"
+                                  onClick={() => startEditIdentity(id)}
+                                  className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
                                 >
-                                  <Pencil className="h-3.5 w-3.5" />
+                                  Edit
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() =>
                                     setConfirmModal({
-                                      title: `Delete "${biz.name}"?`,
+                                      title: `Remove identity <${id.email}>?`,
                                       description:
-                                        'This removes the business domain, sender identities, outbound provider config, and all threads stored under this workspace.',
-                                      confirmLabel: 'Delete business',
+                                        'You will no longer be able to send from this sender identity until you add it again.',
+                                      confirmLabel: 'Remove identity',
                                       variant: 'danger',
                                       onConfirm: async () => {
-                                        await api.deleteBusiness(biz.id);
+                                        await api.deleteIdentity(id.id);
                                         onRefreshData();
-                                        showStatus(`Deleted ${biz.name}`);
+                                        showStatus(`Removed ${id.email}`);
                                       },
                                     })
                                   }
-                                  className="rounded p-1 text-[var(--ink-muted)] hover:bg-red-500/10 hover:text-red-500 cursor-pointer"
-                                  title="Delete business"
+                                  className="text-[var(--ink-muted)] hover:text-red-500 cursor-pointer"
                                 >
-                                  <Trash2 className="h-3.5 w-3.5" />
+                                  Remove
                                 </button>
                               </div>
                             </div>
-                          )}
-
-                          <div className="mt-2 space-y-1.5 pl-4">
-                            {biz.identities.map((id) => {
-                              const isEditingId = editingIdId === id.id;
-                              if (isEditingId) {
-                                return (
-                                  <form
-                                    key={id.id}
-                                    onSubmit={(e) => void handleSaveEditIdentity(e, id.id)}
-                                    className="space-y-2 rounded-lg border border-[var(--hairline)] bg-[var(--surface-sidebar)] p-2.5 text-[12px]"
-                                  >
-                                    <div className="font-mono text-[11px] text-[var(--ink-muted)]">
-                                      Editing &lt;{id.email}&gt;
-                                    </div>
-                                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                                      <div>
-                                        <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
-                                          Display Name
-                                        </label>
-                                        <input
-                                          required
-                                          value={editIdName}
-                                          onChange={(e) => setEditIdName(e.target.value)}
-                                          className={inputCls}
-                                        />
-                                      </div>
-                                      <div>
-                                        <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
-                                          Reply-To (optional)
-                                        </label>
-                                        <input
-                                          type="email"
-                                          value={editIdReplyTo}
-                                          onChange={(e) => setEditIdReplyTo(e.target.value)}
-                                          placeholder="support@domain.com"
-                                          className={inputCls}
-                                        />
-                                      </div>
-                                    </div>
-                                    <div>
-                                      <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
-                                        Signature (plain text / line breaks)
-                                      </label>
-                                      <textarea
-                                        rows={2}
-                                        value={editIdSig}
-                                        onChange={(e) => setEditIdSig(e.target.value)}
-                                        placeholder="Best regards,&#10;Your Name"
-                                        className="w-full rounded-md border border-[var(--hairline)] bg-[var(--surface-canvas)] p-2 text-[12px] text-[var(--ink-primary)] outline-none focus:border-[var(--accent)]"
-                                      />
-                                    </div>
-                                    <div className="flex items-center justify-between pt-0.5">
-                                      <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--ink-secondary)] cursor-pointer">
-                                        <input
-                                          type="checkbox"
-                                          checked={editIdDefault}
-                                          onChange={(e) => setEditIdDefault(e.target.checked)}
-                                          className="h-3.5 w-3.5 accent-[var(--accent)]"
-                                        />
-                                        <span>Default sender for {biz.name}</span>
-                                      </label>
-                                      <div className="flex items-center gap-1.5">
-                                        <button
-                                          type="button"
-                                          onClick={() => setEditingIdId(null)}
-                                          className="rounded-md border border-[var(--hairline)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-elevated)] cursor-pointer"
-                                        >
-                                          Cancel
-                                        </button>
-                                        <button
-                                          type="submit"
-                                          disabled={savingEditId}
-                                          className="rounded-md bg-[var(--accent)] px-3 py-1 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 cursor-pointer"
-                                        >
-                                          {savingEditId ? 'Saving...' : 'Save'}
-                                        </button>
-                                      </div>
-                                    </div>
-                                  </form>
-                                );
-                              }
-
-                              return (
-                                <div
-                                  key={id.id}
-                                  className="flex items-center justify-between gap-2 text-[12px] text-[var(--ink-secondary)]"
-                                >
-                                  <span className="min-w-0 truncate">
-                                    <span className="font-medium text-[var(--ink-primary)]">
-                                      {id.displayName}
-                                    </span>{' '}
-                                    &lt;{id.email}&gt;
-                                    {id.isDefault && (
-                                      <span className="ml-1.5 rounded bg-[var(--surface-elevated)] px-1.5 py-0.5 text-[10px]">
-                                        Default
-                                      </span>
-                                    )}
-                                    {id.replyTo && (
-                                      <span className="ml-1.5 text-[11px] text-[var(--ink-muted)]">
-                                        · Reply-To: {id.replyTo}
-                                      </span>
-                                    )}
-                                  </span>
-                                  <div className="flex shrink-0 items-center gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={() => startEditIdentity(id)}
-                                      className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                    >
-                                      Edit
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setConfirmModal({
-                                          title: `Remove identity <${id.email}>?`,
-                                          description:
-                                            'You will no longer be able to send from this sender identity until you add it again.',
-                                          confirmLabel: 'Remove identity',
-                                          variant: 'danger',
-                                          onConfirm: async () => {
-                                            await api.deleteIdentity(id.id);
-                                            onRefreshData();
-                                            showStatus(`Removed ${id.email}`);
-                                          },
-                                        })
-                                      }
-                                      className="text-[var(--ink-muted)] hover:text-red-500 cursor-pointer"
-                                    >
-                                      Remove
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      );
-                    })}
+                          );
+                        })}
+                      </div>
+                    </div>
                   </div>
-                )}
-              </div>
 
-              {/* Add business form */}
-              <form
-                onSubmit={(e) => void handleCreateBusiness(e)}
-                className="space-y-3 border-t border-[var(--hairline)] pt-5"
-              >
-                <h3 className="text-[13px] font-semibold text-[var(--ink-primary)]">
-                  Add New Business Domain
-                </h3>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div>
-                    <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
-                      Business Name
-                    </label>
-                    <input
-                      required
-                      value={bizName}
-                      onChange={(e) => setBizName(e.target.value)}
-                      placeholder="Zavi Digital"
-                      className={inputCls}
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
-                      Primary Domain
-                    </label>
-                    <input
-                      required
-                      value={bizDomain}
-                      onChange={(e) => setBizDomain(e.target.value)}
-                      placeholder="zavidigital.com"
-                      className={inputCls}
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
-                      Default Sender Email
-                    </label>
-                    <input
-                      type="email"
-                      value={bizEmail}
-                      onChange={(e) => setBizEmail(e.target.value)}
-                      placeholder="founder@zavidigital.com"
-                      className={inputCls}
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
-                      Display Name
-                    </label>
-                    <input
-                      value={bizDisplayName}
-                      onChange={(e) => setBizDisplayName(e.target.value)}
-                      placeholder="Rochman — Zavi Digital"
-                      className={inputCls}
-                    />
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-3">
-                  <span className="text-[11px] font-medium text-[var(--ink-muted)]">Badge Color:</span>
-                  <div className="flex gap-1.5">
-                    {BIZ_COLORS.map((c) => (
-                      <button
-                        key={c}
-                        type="button"
-                        onClick={() => setBizColor(c)}
-                        className={`h-5 w-5 rounded-full cursor-pointer ${
-                          bizColor === c ? 'ring-2 ring-[var(--ink-primary)] ring-offset-2' : ''
-                        }`}
-                        style={{ backgroundColor: c }}
-                      />
-                    ))}
-                  </div>
-                </div>
-
-                <div>
-                  <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
-                    Default Signature (plain text / line breaks)
-                  </label>
-                  <textarea
-                    rows={2}
-                    value={bizSignature}
-                    onChange={(e) => setBizSignature(e.target.value)}
-                    placeholder="Best regards,&#10;Rochman — Founder, Zavi Digital"
-                    className="w-full rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] p-2 text-[13px] text-[var(--ink-primary)] outline-none focus:border-[var(--accent)]"
-                  />
-                </div>
-
-                <button
-                  type="submit"
-                  className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--accent-hover)] cursor-pointer"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>Add Business</span>
-                </button>
-              </form>
-
-              {/* Add alias identity to existing business */}
-              {userBusinesses.length > 0 && (
-                <form
-                  onSubmit={(e) => void handleAddIdentity(e)}
-                  className="space-y-3 border-t border-[var(--hairline)] pt-5"
-                >
-                  <h3 className="text-[13px] font-semibold text-[var(--ink-primary)]">
-                    Add Additional Sender Identity / Alias
-                  </h3>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                    <select
-                      required
-                      value={newIdBizId}
-                      onChange={(e) => setNewIdBizId(e.target.value)}
-                      className={inputCls}
-                    >
-                      <option value="">Select business...</option>
-                      {userBusinesses.map((b) => (
-                        <option key={b.id} value={b.id}>
-                          {b.name} ({b.domain})
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      required
-                      type="email"
-                      value={newIdEmail}
-                      onChange={(e) => setNewIdEmail(e.target.value)}
-                      placeholder="sales@domain.com"
-                      className={inputCls}
-                    />
-                    <input
-                      required
-                      value={newIdName}
-                      onChange={(e) => setNewIdName(e.target.value)}
-                      placeholder="Sales Team"
-                      className={inputCls}
-                    />
-                  </div>
-                  <textarea
-                    rows={2}
-                    value={newIdSig}
-                    onChange={(e) => setNewIdSig(e.target.value)}
-                    placeholder="Optional signature for this alias..."
-                    className="w-full rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] p-2 text-[13px] text-[var(--ink-primary)] outline-none focus:border-[var(--accent)]"
-                  />
-                  <button
-                    type="submit"
-                    className="rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-elevated)] cursor-pointer"
+                  {/* Add alias identity to the configured domain */}
+                  <form
+                    onSubmit={(e) => void handleAddIdentity(e)}
+                    className="space-y-3 border-t border-[var(--hairline)] pt-5"
                   >
-                    Add Identity
-                  </button>
-                </form>
+                    <h3 className="text-[13px] font-semibold text-[var(--ink-primary)]">
+                      Add Sender Alias for {primaryDomain.domain}
+                    </h3>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <input
+                        required
+                        type="email"
+                        value={newIdEmail}
+                        onChange={(e) => setNewIdEmail(e.target.value)}
+                        placeholder={`support@${primaryDomain.domain}`}
+                        className={inputCls}
+                      />
+                      <input
+                        required
+                        value={newIdName}
+                        onChange={(e) => setNewIdName(e.target.value)}
+                        placeholder="Support Team"
+                        className={inputCls}
+                      />
+                    </div>
+                    <textarea
+                      rows={2}
+                      value={newIdSig}
+                      onChange={(e) => setNewIdSig(e.target.value)}
+                      placeholder="Optional signature for this alias..."
+                      className="w-full rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] p-2 text-[13px] text-[var(--ink-primary)] outline-none focus:border-[var(--accent)]"
+                    />
+                    <button
+                      type="submit"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-elevated)] cursor-pointer"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>Add Alias</span>
+                    </button>
+                  </form>
+                </>
               )}
             </div>
           )}
 
-          {/* TAB 2: OUTBOUND PROVIDERS */}
+          {/* TAB 2: OUTBOUND PROVIDER */}
           {tab === 'providers' && (
             <div className="space-y-5">
-              {userBusinesses.length === 0 ? (
+              {!primaryDomain ? (
                 <p className="text-[13px] text-[var(--ink-muted)]">
-                  Add a business first in the Businesses tab.
+                  Configure your domain first in the Domain &amp; Identities tab.
                 </p>
               ) : (
                 <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-3.5 py-2.5 text-[12px]">
+                    <div className="flex items-center gap-2">
+                      <Globe className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      <span className="font-medium text-[var(--ink-primary)]">
+                        {primaryDomain.domain}
+                      </span>
+                    </div>
+                    <span className="text-[var(--ink-muted)]">
+                      {primaryDomain.provider
+                        ? `Active: ${primaryDomain.provider.summaryLabel}`
+                        : 'No outbound relay configured yet'}
+                    </span>
+                  </div>
+
                   <form onSubmit={(e) => void handleSaveProvider(e)} className="space-y-4">
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                      <div>
-                        <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
-                          Business
-                        </label>
-                        <select
-                          value={effectiveProvBizId}
-                          onChange={(e) => setProvBizId(e.target.value)}
-                          className={inputCls}
-                        >
-                          {userBusinesses.map((b) => (
-                            <option key={b.id} value={b.id}>
-                              {b.name} ({b.domain}){b.provider ? ` — ${b.provider.summaryLabel}` : ''}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
-                          Provider Type
-                        </label>
-                        <select
-                          value={provType}
-                          onChange={(e) => {
-                            const next = e.target.value as ProviderType;
-                            setProvType(next);
-                            if (next === 'brevo') setDkimSelector('mail');
-                            else if (next === 'smtp2go') setDkimSelector('s1');
-                            else if (next === 'resend') setDkimSelector('resend');
-                            else setDkimSelector('default');
-                          }}
-                          className={inputCls}
-                        >
-                          <option value="brevo">Brevo HTTP API (Free 300 emails/day)</option>
-                          <option value="smtp2go">SMTP2GO HTTP API (Free 1,000 emails/mo)</option>
-                          <option value="resend">Resend HTTP API (Free 3,000 emails/mo)</option>
-                          <option value="custom_http">Custom HTTP Relay API (Any provider)</option>
-                          {appMode === 'local' && (
-                            <option value="smtp">SMTP Relay (Local Server only — 465/587)</option>
-                          )}
-                        </select>
-                      </div>
+                    <div className="max-w-md">
+                      <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
+                        Provider Type
+                      </label>
+                      <select
+                        value={provType}
+                        onChange={(e) => {
+                          const next = e.target.value as ProviderType;
+                          setProvType(next);
+                          if (next === 'brevo') setDkimSelector('mail');
+                          else if (next === 'smtp2go') setDkimSelector('s1');
+                          else if (next === 'resend') setDkimSelector('resend');
+                          else setDkimSelector('default');
+                        }}
+                        className={inputCls}
+                      >
+                        <option value="brevo">Brevo HTTP API (Free 300 emails/day)</option>
+                        <option value="smtp2go">SMTP2GO HTTP API (Free 1,000 emails/mo)</option>
+                        <option value="resend">Resend HTTP API (Free 3,000 emails/mo)</option>
+                        <option value="custom_http">Custom HTTP Relay API (Any provider)</option>
+                        {appMode === 'local' && (
+                          <option value="smtp">SMTP Relay (Local Server only — 465/587)</option>
+                        )}
+                      </select>
                     </div>
 
                     {provType === 'smtp' ? (
@@ -1540,28 +1466,22 @@ export function SettingsModal(props: SettingsModalProps) {
           {/* TAB 3: DNS & DELIVERABILITY */}
           {tab === 'dns' && (
             <div className="space-y-4">
-              {userBusinesses.length === 0 ? (
+              {!primaryDomain ? (
                 <p className="text-[13px] text-[var(--ink-muted)]">
-                  Add a business domain first to run live DNS deliverability checks.
+                  Configure your domain first in the Domain &amp; Identities tab to run live DNS
+                  deliverability checks.
                 </p>
               ) : (
                 <>
                   <div className="flex flex-wrap items-end gap-3">
                     <div className="min-w-[220px] flex-1">
                       <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
-                        Business Domain
+                        Configured Domain
                       </label>
-                      <select
-                        value={effectiveDnsBizId}
-                        onChange={(e) => setDnsBizId(e.target.value)}
-                        className={inputCls}
-                      >
-                        {userBusinesses.map((b) => (
-                          <option key={b.id} value={b.id}>
-                            {b.name} ({b.domain})
-                          </option>
-                        ))}
-                      </select>
+                      <div className="flex h-8 items-center gap-2 rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-2.5 font-mono text-[13px] text-[var(--ink-primary)]">
+                        <Globe className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        <span>{primaryDomain.domain}</span>
+                      </div>
                     </div>
                     <div className="w-40">
                       <label className="mb-1 block text-[11px] font-medium text-[var(--ink-muted)]">
@@ -1810,7 +1730,7 @@ export function SettingsModal(props: SettingsModalProps) {
                       required
                       value={driveRootFolder}
                       onChange={(e) => setDriveRootFolder(e.target.value)}
-                      placeholder="MultiZmail Archive"
+                      placeholder="zvmail Archive"
                       className={inputCls}
                     />
                   </div>
@@ -1850,7 +1770,7 @@ export function SettingsModal(props: SettingsModalProps) {
                     disabled={driveBusy || !driveSummary?.configured}
                     onClick={() => void handleBackupDriveMetadata()}
                     className="inline-flex items-center gap-1.5 rounded-md border border-[var(--hairline)] bg-[var(--surface-sidebar)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink-primary)] hover:bg-[var(--surface-elevated)] disabled:opacity-50 cursor-pointer"
-                    title="Backup businesses, identities, labels, and folder/star/read states (no secrets)"
+                    title="Backup domain config, identities, labels, and folder/star/read states (no secrets)"
                   >
                     {driveAction === 'metadata' ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -2064,7 +1984,7 @@ export function SettingsModal(props: SettingsModalProps) {
                   </li>
                 </ol>
                 <div className="pt-1 font-mono text-[11px] text-[var(--ink-muted)]">
-                  Drive layout: {driveRootFolder || 'MultiZmail Archive'}/&lt;domain&gt;/&lt;YYYY&gt;/&lt;MM&gt;/inbound|outbound/ + _backup/workspace-meta.json
+                  Drive layout: {driveRootFolder || 'zvmail Archive'}/&lt;domain&gt;/&lt;YYYY&gt;/&lt;MM&gt;/inbound|outbound/ + _backup/workspace-meta.json
                 </div>
               </div>
             </div>

@@ -25,7 +25,7 @@ import type {
   ThreadListResponse,
   UpsertDriveSyncConfigInput,
   UpsertProviderInput,
-} from '@multibiz/shared';
+} from '@zvmail/shared';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -59,7 +59,25 @@ export const api = {
     }),
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
 
-  // Businesses & Identities
+  // Single Domain & Identities
+  getDomain: () => request<{ domain: BusinessDTO | null }>('/api/domain'),
+  saveDomain: (payload: {
+    name: string;
+    domain: string;
+    color?: string;
+    defaultIdentity?: {
+      email: string;
+      displayName: string;
+      replyTo?: string | null;
+      signatureHtml?: string;
+      signatureText?: string;
+      isDefault?: boolean;
+    };
+  }) =>
+    request<{ domain: BusinessDTO | null }>('/api/domain', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
   listBusinesses: () => request<{ items: BusinessDTO[] }>('/api/businesses'),
   createBusiness: (payload: {
     name: string;

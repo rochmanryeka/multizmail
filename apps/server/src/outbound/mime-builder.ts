@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
-import { sanitizeMimeType, stripHeaderCrlf, type EmailAddress } from '@multibiz/shared';
+import { sanitizeMimeType, stripHeaderCrlf, type EmailAddress } from '@zvmail/shared';
 
 export interface OutboundAttachmentInput {
   id: string;

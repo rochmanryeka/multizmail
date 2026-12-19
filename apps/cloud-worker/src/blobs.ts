@@ -1,4 +1,4 @@
-import type { StorageMode } from '@multibiz/shared';
+import type { StorageMode } from '@zvmail/shared';
 import type { CloudEnv } from './types.js';
 
 // 375,000 raw bytes is an exact multiple of 3 -> 500,000 base64 chars (well below D1 1MB row limit)

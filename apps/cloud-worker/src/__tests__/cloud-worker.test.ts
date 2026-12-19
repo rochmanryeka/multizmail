@@ -654,20 +654,20 @@ describe('Full-Cloud Cloudflare Worker (Free Tier D1 + HTTP Relays)', () => {
     );
     const bizA = (await bizARes.json()) as { id: string; identities: Array<{ id: string }> };
 
-    const bizBRes = await app.fetch(
-      new Request('https://mail.example.com/api/businesses', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', cookie },
-        body: JSON.stringify({
-          name: 'Biz B',
-          domain: 'bizb.example',
-          color: '#059669',
-          defaultIdentity: { email: 'ceo@bizb.example', displayName: 'Biz B CEO', isDefault: true },
-        }),
-      }),
-      env,
-    );
-    const bizB = (await bizBRes.json()) as { id: string; identities: Array<{ id: string }> };
+    // Seed a legacy secondary row directly in SQLite to verify DB-level isolation defenses
+    sqliteDb
+      .prepare(
+        `INSERT INTO businesses (id, name, slug, domain, color, is_active, is_system)
+         VALUES ('biz_legacy_b', 'Biz B', 'biz-b', 'bizb.example', '#059669', 1, 0)`,
+      )
+      .run();
+    sqliteDb
+      .prepare(
+        `INSERT INTO identities (id, business_id, email, display_name, is_default)
+         VALUES ('id_legacy_b', 'biz_legacy_b', 'ceo@bizb.example', 'Biz B CEO', 1)`,
+      )
+      .run();
+    const bizB = { id: 'biz_legacy_b', identities: [{ id: 'id_legacy_b' }] };
 
     // 1. Cross-business routing hijack + spoofed Authentication-Results + future Date pinning
     const spoofedEml = [
@@ -898,7 +898,7 @@ describe('Full-Cloud Cloudflare Worker (Free Tier D1 + HTTP Relays)', () => {
           return new Response(
             JSON.stringify({
               ok: true,
-              message: 'Connected to Google Drive folder "MultiZmail Archive"',
+              message: 'Connected to Google Drive folder "zvmail Archive"',
               rootFolderUrl: 'https://drive.google.com/drive/folders/root123',
               accountEmail: 'zavigrid@gmail.com',
             }),
@@ -931,7 +931,7 @@ describe('Full-Cloud Cloudflare Worker (Free Tier D1 + HTTP Relays)', () => {
           enabled: true,
           webhookUrl: 'https://evil.example.com/hook',
           secretToken: 'super-secret-drive-token-123456',
-          rootFolderName: 'MultiZmail Archive',
+          rootFolderName: 'zvmail Archive',
         }),
       }),
       env,
@@ -947,7 +947,7 @@ describe('Full-Cloud Cloudflare Worker (Free Tier D1 + HTTP Relays)', () => {
           enabled: true,
           webhookUrl: 'https://script.google.com/macros/s/AKfycbTestBridge123/exec',
           secretToken: 'super-secret-drive-token-123456',
-          rootFolderName: 'MultiZmail Archive',
+          rootFolderName: 'zvmail Archive',
           syncInbound: true,
           syncOutbound: true,
         }),
@@ -1174,7 +1174,7 @@ describe('Full-Cloud Cloudflare Worker (Free Tier D1 + HTTP Relays)', () => {
           enabled: true,
           webhookUrl: 'https://script.google.com/macros/s/AKfycbRestoreTest999/exec',
           secretToken: 'restore-secret-key-9876543210',
-          rootFolderName: 'MultiZmail Archive',
+          rootFolderName: 'zvmail Archive',
           syncInbound: true,
           syncOutbound: true,
         }),
@@ -1497,19 +1497,19 @@ describe('Full-Cloud Cloudflare Worker (Free Tier D1 + HTTP Relays)', () => {
       env,
     );
     const b1 = (await b1Res.json()) as { id: string; identities: Array<{ id: string }> };
-    const b2Res = await app.fetch(
-      new Request('https://mail.example.com/api/businesses', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', cookie },
-        body: JSON.stringify({
-          name: 'Cloud B',
-          domain: 'cloudb.example',
-          defaultIdentity: { email: 'b@cloudb.example', displayName: 'B', isDefault: true },
-        }),
-      }),
-      env,
-    );
-    const b2 = (await b2Res.json()) as { id: string; identities: Array<{ id: string }> };
+    sqliteDb
+      .prepare(
+        `INSERT INTO businesses (id, name, slug, domain, color, is_active, is_system)
+         VALUES ('biz_legacy_b2', 'Cloud B', 'cloud-b', 'cloudb.example', '#059669', 1, 0)`,
+      )
+      .run();
+    sqliteDb
+      .prepare(
+        `INSERT INTO identities (id, business_id, email, display_name, is_default)
+         VALUES ('id_legacy_b2', 'biz_legacy_b2', 'b@cloudb.example', 'B', 1)`,
+      )
+      .run();
+    const b2 = { id: 'biz_legacy_b2', identities: [{ id: 'id_legacy_b2' }] };
 
     const mismatchDraft = await app.fetch(
       new Request('https://mail.example.com/api/drafts', {
@@ -1643,7 +1643,7 @@ describe('Full-Cloud Cloudflare Worker (Free Tier D1 + HTTP Relays)', () => {
           enabled: true,
           webhookUrl: 'https://script.google.com/macros/s/AKfycbSecTest/exec',
           secretToken: 'very-strong-drive-secret-123456',
-          rootFolderName: 'MultiZmail Archive',
+          rootFolderName: 'zvmail Archive',
         }),
       }),
       env,
@@ -1756,21 +1756,19 @@ describe('Full-Cloud Cloudflare Worker (Free Tier D1 + HTTP Relays)', () => {
       )
     ).json()) as { id: string; identities: Array<{ id: string }> };
 
-    const bizB = (await (
-      await app.fetch(
-        new Request('https://mail.example.com/api/businesses', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', cookie },
-          body: JSON.stringify({
-            name: 'CloudB',
-            domain: 'cb-iso.example',
-            color: '#059669',
-            defaultIdentity: { email: 'b@cb-iso.example', displayName: 'B', isDefault: true },
-          }),
-        }),
-        env,
+    sqliteDb
+      .prepare(
+        `INSERT INTO businesses (id, name, slug, domain, color, is_active, is_system)
+         VALUES ('biz_legacy_iso_b', 'CloudB', 'cloud-iso-b', 'cb-iso.example', '#059669', 1, 0)`,
       )
-    ).json()) as { id: string; identities: Array<{ id: string }> };
+      .run();
+    sqliteDb
+      .prepare(
+        `INSERT INTO identities (id, business_id, email, display_name, is_default)
+         VALUES ('id_legacy_iso_b', 'biz_legacy_iso_b', 'b@cb-iso.example', 'B', 1)`,
+      )
+      .run();
+    const bizB = { id: 'biz_legacy_iso_b', identities: [{ id: 'id_legacy_iso_b' }] };
 
     const lblA = (await (
       await app.fetch(
@@ -1860,5 +1858,120 @@ describe('Full-Cloud Cloudflare Worker (Free Tier D1 + HTTP Relays)', () => {
       env,
     );
     expect(hugeAttRes.status).toBe(413);
+  });
+
+  it('enforces single-domain config via /api/domain, blocks a 2nd domain, and auto-provisions from MAIL_DOMAIN env', async () => {
+    const app = createCloudApp();
+    const cookie = await loginAndGetCookie(app);
+
+    // 1. Before configuration, GET /api/domain returns null
+    const emptyRes = await app.fetch(
+      new Request('https://mail.example.com/api/domain', { headers: { cookie } }),
+      env,
+    );
+    expect(emptyRes.status).toBe(200);
+    expect(((await emptyRes.json()) as { domain: unknown }).domain).toBeNull();
+
+    // 2. PUT /api/domain configures the single domain + default identity
+    const putCreate = await app.fetch(
+      new Request('https://mail.example.com/api/domain', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          name: 'zvmail',
+          domain: 'zvmail.io',
+          defaultIdentity: {
+            email: 'hello@zvmail.io',
+            displayName: 'zvmail Team',
+            isDefault: true,
+          },
+        }),
+      }),
+      env,
+    );
+    expect(putCreate.status).toBe(201);
+    const createdBody = (await putCreate.json()) as {
+      domain: { id: string; name: string; domain: string; identities: Array<{ email: string }> };
+    };
+    expect(createdBody.domain.domain).toBe('zvmail.io');
+    expect(createdBody.domain.identities[0]?.email).toBe('hello@zvmail.io');
+
+    // 3. Attempting to add a second domain via POST /api/businesses is rejected with 409 SINGLE_DOMAIN_ONLY
+    const secondRes = await app.fetch(
+      new Request('https://mail.example.com/api/businesses', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          name: 'Another Brand',
+          domain: 'second.io',
+        }),
+      }),
+      env,
+    );
+    expect(secondRes.status).toBe(409);
+    expect(((await secondRes.json()) as { error: string }).error).toBe('SINGLE_DOMAIN_ONLY');
+
+    // 4. PUT /api/domain updates the single configured domain in place
+    const putUpdate = await app.fetch(
+      new Request('https://mail.example.com/api/domain', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({
+          name: 'zvmail HQ',
+          domain: 'mail.zvmail.io',
+        }),
+      }),
+      env,
+    );
+    expect(putUpdate.status).toBe(200);
+    const updatedBody = (await putUpdate.json()) as {
+      domain: { id: string; name: string; domain: string };
+    };
+    expect(updatedBody.domain.id).toBe(createdBody.domain.id);
+    expect(updatedBody.domain.domain).toBe('mail.zvmail.io');
+
+    // 5. Auto-provisioning from MAIL_DOMAIN env var works even before UI visit (on inbound mail)
+    const fresh = createSqliteD1();
+    try {
+      const envWithDomain: CloudEnv = {
+        ...env,
+        DB: fresh.db,
+        MAIL_DOMAIN: 'auto.zvmail.io',
+        MAIL_NAME: 'Auto zvmail',
+        MAIL_DEFAULT_EMAIL: 'inbox@auto.zvmail.io',
+      };
+      const inbound = await handleCloudInboundEmail(
+        makeIncomingEmail(
+          [
+            'From: External <ext@partner.example>',
+            'To: inbox@auto.zvmail.io',
+            'Subject: Env Bootstrapped Mail',
+            'Message-ID: <auto-env-1@partner.example>',
+            'Content-Type: text/plain; charset=utf-8',
+            '',
+            'Hello auto-provisioned domain!',
+          ].join('\r\n'),
+          'ext@partner.example',
+          'inbox@auto.zvmail.io',
+        ),
+        envWithDomain,
+      );
+      expect(inbound.status).toBe('imported');
+
+      const autoCookie = await loginAndGetCookie(app);
+      const getDomainRes = await app.fetch(
+        new Request('https://mail.example.com/api/domain', { headers: { cookie: autoCookie } }),
+        envWithDomain,
+      );
+      expect(getDomainRes.status).toBe(200);
+      const autoDomain = (await getDomainRes.json()) as {
+        domain: { domain: string; name: string; identities: Array<{ email: string }> };
+      };
+      expect(autoDomain.domain.domain).toBe('auto.zvmail.io');
+      expect(autoDomain.domain.name).toBe('Auto zvmail');
+      expect(autoDomain.domain.identities[0]?.email).toBe('inbox@auto.zvmail.io');
+    } finally {
+      fresh.raw.close();
+    }
   });
 });

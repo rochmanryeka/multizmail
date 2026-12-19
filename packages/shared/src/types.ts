@@ -1,4 +1,4 @@
-// Shared TypeScript Contracts for MultiBiz Webmail
+// Shared TypeScript Contracts for zvmail
 
 export type StorageMode = 'r2' | 'd1_only';
 export type MailFolder = 'inbox' | 'sent' | 'archive' | 'spam' | 'trash';

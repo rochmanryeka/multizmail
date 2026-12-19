@@ -15,7 +15,7 @@ import type {
   SendEmailRequest,
   ThreadDetailDTO,
   ThreadListResponse,
-} from '@multibiz/shared';
+} from '@zvmail/shared';
 import { LoginScreen } from './components/auth/LoginScreen.js';
 import {
   FloatingComposer,
@@ -108,14 +108,15 @@ export function App() {
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
   const [darkMode, setDarkMode] = useState<boolean>(() => {
-    return localStorage.getItem('multibiz-theme') === 'dark';
+    return (
+      (localStorage.getItem('zvmail-theme') ?? localStorage.getItem('multibiz-theme')) === 'dark'
+    );
   });
   const [layoutMode, setLayoutMode] = useState<'split' | 'classic'>(() => {
-    const saved = localStorage.getItem('multibiz-layout');
+    const saved = localStorage.getItem('zvmail-layout') ?? localStorage.getItem('multibiz-layout');
     return saved === 'split' ? 'split' : 'classic';
   });
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [selectedBusinessId, setSelectedBusinessId] = useState<string | null>(null);
   const [selectedFolder, setSelectedFolder] = useState<NavFolder>('inbox');
   const [selectedLabelId, setSelectedLabelId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -136,7 +137,7 @@ export function App() {
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [sendErrorBanner, setSendErrorBanner] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('businesses');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('domain');
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
 
@@ -154,7 +155,7 @@ export function App() {
     [],
   );
 
-  const openSettingsAt = useCallback((initialTab: SettingsTab = 'businesses') => {
+  const openSettingsAt = useCallback((initialTab: SettingsTab = 'domain') => {
     setSettingsInitialTab(initialTab);
     setSettingsOpen(true);
   }, []);
@@ -173,11 +174,11 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
-    localStorage.setItem('multibiz-theme', darkMode ? 'dark' : 'light');
+    localStorage.setItem('zvmail-theme', darkMode ? 'dark' : 'light');
   }, [darkMode]);
 
   useEffect(() => {
-    localStorage.setItem('multibiz-layout', layoutMode);
+    localStorage.setItem('zvmail-layout', layoutMode);
   }, [layoutMode]);
 
   useEffect(() => {
@@ -225,13 +226,13 @@ export function App() {
     refetchInterval: cloudPollMs,
   });
   const labelsQuery = useQuery({
-    queryKey: ['labels', selectedBusinessId],
-    queryFn: () => api.listLabels(selectedBusinessId ?? undefined),
+    queryKey: ['labels'],
+    queryFn: () => api.listLabels(),
     enabled: isAuthenticated,
   });
   const draftsQuery = useQuery({
-    queryKey: ['drafts', selectedBusinessId],
-    queryFn: () => api.listDrafts(selectedBusinessId ?? undefined),
+    queryKey: ['drafts'],
+    queryFn: () => api.listDrafts(),
     enabled: isAuthenticated,
   });
   const syncStatusQuery = useQuery({
@@ -250,12 +251,11 @@ export function App() {
   const threadsQueryKey = useMemo(
     () => [
       'threads',
-      selectedBusinessId,
       selectedFolder,
       selectedLabelId,
       debouncedSearchQuery,
     ],
-    [selectedBusinessId, selectedFolder, selectedLabelId, debouncedSearchQuery],
+    [selectedFolder, selectedLabelId, debouncedSearchQuery],
   );
 
   const threadsQuery = useInfiniteQuery({
@@ -263,7 +263,6 @@ export function App() {
     initialPageParam: undefined as string | undefined,
     queryFn: ({ pageParam }) =>
       api.listThreads({
-        businessId: selectedBusinessId ?? undefined,
         folder: selectedFolder === 'drafts' ? 'inbox' : selectedFolder,
         labelId: selectedLabelId ?? undefined,
         q: debouncedSearchQuery || undefined,
@@ -282,10 +281,9 @@ export function App() {
   });
 
   const businesses = useMemo(() => businessesQuery.data?.items ?? [], [businessesQuery.data]);
-  const userBusinesses = useMemo(() => businesses.filter((b) => !b.isSystem), [businesses]);
-  const selectedBusiness = useMemo(
-    () => businesses.find((b) => b.id === selectedBusinessId) ?? null,
-    [businesses, selectedBusinessId],
+  const primaryDomain = useMemo(
+    () => businesses.find((b) => !b.isSystem) ?? null,
+    [businesses],
   );
 
   const threads = useMemo(() => {
@@ -308,25 +306,21 @@ export function App() {
 
   // Dynamic browser tab title with live unread count
   const totalUnread = useMemo(
-    () =>
-      selectedBusinessId
-        ? (businesses.find((b) => b.id === selectedBusinessId)?.unreadCount ?? 0)
-        : businesses.reduce((sum, b) => sum + b.unreadCount, 0),
-    [businesses, selectedBusinessId],
+    () => businesses.reduce((sum, b) => sum + b.unreadCount, 0),
+    [businesses],
   );
 
   useEffect(() => {
     if (!isAuthenticated) {
-      document.title = 'MultiZmail';
+      document.title = 'zvmail';
       return;
     }
     const folderTitle = FOLDER_TITLES[selectedFolder] ?? 'Inbox';
-    const bizPrefix = selectedBusiness ? `${selectedBusiness.name} · ` : '';
     document.title =
       totalUnread > 0
-        ? `(${totalUnread}) ${bizPrefix}${folderTitle} — MultiZmail`
-        : `${bizPrefix}${folderTitle} — MultiZmail`;
-  }, [isAuthenticated, totalUnread, selectedFolder, selectedBusiness]);
+        ? `(${totalUnread}) ${folderTitle} — zvmail`
+        : `${folderTitle} — zvmail`;
+  }, [isAuthenticated, totalUnread, selectedFolder]);
 
   const refreshAll = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ['businesses'] });
@@ -526,13 +520,10 @@ export function App() {
     if (selectedFolder !== 'trash' && selectedFolder !== 'spam') return;
     const folderLabel = selectedFolder === 'trash' ? 'Trash' : 'Spam';
     const targetFolder = selectedFolder;
-    const bizFilter = selectedBusinessId ?? undefined;
 
     setConfirmState({
       title: `Empty ${folderLabel} now?`,
-      description: `All conversations currently in ${folderLabel}${
-        selectedBusiness ? ` for ${selectedBusiness.name}` : ''
-      } will be permanently deleted. This cannot be undone.`,
+      description: `All conversations currently in ${folderLabel} will be permanently deleted. This cannot be undone.`,
       confirmLabel: `Empty ${folderLabel}`,
       variant: 'danger',
       onConfirm: async () => {
@@ -540,7 +531,6 @@ export function App() {
         // Loop in safe batches of 100 until folder is empty
         for (let guard = 0; guard < 50; guard++) {
           const page = await api.listThreads({
-            businessId: bizFilter,
             folder: targetFolder,
             limit: 100,
           });
@@ -560,7 +550,7 @@ export function App() {
         );
       },
     });
-  }, [refreshAll, selectedBusiness, selectedBusinessId, selectedFolder, showActionToast]);
+  }, [refreshAll, selectedFolder, showActionToast]);
 
   const handleDeleteLabel = useCallback(
     (labelId: string, labelName: string) => {
@@ -614,11 +604,12 @@ export function App() {
 
   const openNewComposer = useCallback(() => {
     const preferredBiz =
-      businesses.find((b) => b.id === selectedBusinessId && b.identities.length > 0) ??
-      businesses.find((b) => !b.isSystem && b.identities.length > 0);
+      primaryDomain && primaryDomain.identities.length > 0
+        ? primaryDomain
+        : businesses.find((b) => !b.isSystem && b.identities.length > 0);
 
     if (!preferredBiz) {
-      setSettingsOpen(true);
+      openSettingsAt('domain');
       return;
     }
 
@@ -640,7 +631,7 @@ export function App() {
       bodyHtml: sigHtml,
       bodyText: defaultId.signatureText ? `\n\n${defaultId.signatureText}` : '',
     });
-  }, [businesses, selectedBusinessId]);
+  }, [businesses, openSettingsAt, primaryDomain]);
 
   const openReplyComposer = useCallback(
     (message: MessageDTO, mode: 'reply' | 'reply_all' | 'forward') => {
@@ -968,7 +959,7 @@ export function App() {
   if (authQuery.isLoading) {
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-[var(--surface-shell)] text-[14px] text-[var(--ink-muted)]">
-        Loading MultiZmail...
+        Loading zvmail...
       </div>
     );
   }
@@ -996,7 +987,7 @@ export function App() {
         searchInputRef={searchInputRef}
         query={searchQuery}
         onQueryChange={setSearchQuery}
-        businesses={businesses}
+        configuredDomain={primaryDomain?.domain ?? null}
         darkMode={darkMode}
         onToggleDarkMode={() => setDarkMode((v) => !v)}
         layoutMode={layoutMode}
@@ -1010,7 +1001,7 @@ export function App() {
         }}
         onOpenShortcuts={() => setShortcutsOpen(true)}
         onOpenCommandPalette={() => setPaletteOpen(true)}
-        onOpenSettings={() => openSettingsAt('businesses')}
+        onOpenSettings={() => openSettingsAt('domain')}
         appMode={appMode}
         syncStatus={syncStatusQuery.data}
         onLogout={
@@ -1031,13 +1022,7 @@ export function App() {
           collapsed={sidebarCollapsed}
           mobileOpen={mobileSidebarOpen}
           onCloseMobile={() => setMobileSidebarOpen(false)}
-          businesses={businesses}
-          selectedBusinessId={selectedBusinessId}
-          onSelectBusiness={(id) => {
-            setSelectedBusinessId(id);
-            setSelectedThreadId(null);
-            setCheckedIds(new Set());
-          }}
+          totalUnread={totalUnread}
           selectedFolder={selectedFolder}
           onSelectFolder={(f) => {
             setSelectedFolder(f);
@@ -1051,7 +1036,7 @@ export function App() {
             setSelectedThreadId(null);
           }}
           onCreateLabel={async (name, color) => {
-            await api.createLabel({ name, color, businessId: selectedBusinessId });
+            await api.createLabel({ name, color, businessId: primaryDomain?.id ?? null });
             void queryClient.invalidateQueries({ queryKey: ['labels'] });
             showActionToast(`Label "${name}" created`);
           }}
@@ -1059,7 +1044,6 @@ export function App() {
           draftCount={drafts.length}
           storageUsage={storageUsageQuery.data}
           onCompose={openNewComposer}
-          onOpenSettings={() => openSettingsAt('businesses')}
           onOpenStorage={() => openSettingsAt('sync')}
         />
 
@@ -1078,19 +1062,19 @@ export function App() {
             </div>
           )}
 
-          {/* Guided onboarding bar when no business is configured yet */}
-          {!businessesQuery.isLoading && userBusinesses.length === 0 && (
+          {/* Guided onboarding bar when no domain is configured yet */}
+          {!businessesQuery.isLoading && !primaryDomain && (
             <div className="flex items-center justify-between border-b border-[var(--hairline)] bg-[var(--surface-search)] px-5 py-2.5 text-[13px]">
               <span className="text-[var(--ink-primary)]">
-                Welcome to MultiZmail. Add your first business domain, sender identity, and
-                Brevo / SMTP2GO / Custom HTTP relay to get started.
+                Welcome to zvmail. Configure your domain, sender identity, and outbound relay
+                (Brevo / SMTP2GO / Resend / Custom HTTP) to get started.
               </span>
               <button
                 type="button"
-                onClick={() => setSettingsOpen(true)}
+                onClick={() => openSettingsAt('domain')}
                 className="shrink-0 rounded-full bg-[var(--accent)] px-4 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--accent-hover)] cursor-pointer"
               >
-                Setup First Business
+                Setup Domain
               </button>
             </div>
           )}
@@ -1114,10 +1098,6 @@ export function App() {
                   if (appMode === 'cloud') refreshAll();
                   else syncMutation.mutate();
                 }}
-                isUnifiedMode={selectedBusinessId === null}
-                activeBusinessName={selectedBusiness?.name ?? null}
-                activeBusinessColor={selectedBusiness?.color ?? null}
-                onClearBusinessFilter={() => setSelectedBusinessId(null)}
                 selectedThreadId={selectedThreadId}
                 checkedIds={checkedIds}
                 onToggleCheck={handleToggleCheck}
@@ -1229,7 +1209,7 @@ export function App() {
         open={settingsOpen}
         initialTab={settingsInitialTab}
         onClose={() => setSettingsOpen(false)}
-        businesses={businesses}
+        primaryDomain={primaryDomain}
         syncStatus={syncStatusQuery.data}
         storageUsage={storageUsageQuery.data}
         storageLoading={storageUsageQuery.isFetching}
@@ -1244,15 +1224,9 @@ export function App() {
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
-        businesses={businesses}
         darkMode={darkMode}
         layoutMode={layoutMode}
         appMode={appMode}
-        onSelectBusiness={(id) => {
-          setSelectedBusinessId(id);
-          setSelectedThreadId(null);
-          setCheckedIds(new Set());
-        }}
         onSelectFolder={(folder) => {
           setSelectedLabelId(null);
           setSelectedFolder(folder);
@@ -1268,7 +1242,7 @@ export function App() {
           if (appMode === 'cloud') refreshAll();
           else syncMutation.mutate();
         }}
-        onOpenSettings={() => openSettingsAt('businesses')}
+        onOpenSettings={() => openSettingsAt('domain')}
       />
     </div>
   );

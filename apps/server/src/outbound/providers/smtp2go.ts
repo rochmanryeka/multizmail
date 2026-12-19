@@ -1,4 +1,4 @@
-import { sanitizeMimeType } from '@multibiz/shared';
+import { sanitizeMimeType } from '@zvmail/shared';
 import { formatEmailAddress, type BuiltOutboundEmail } from '../mime-builder.js';
 import type { ProviderSendResult, Smtp2goProviderConfig } from './types.js';
 

@@ -1,4 +1,4 @@
-import type { StorageMode } from '@multibiz/shared';
+import type { StorageMode } from '@zvmail/shared';
 
 export interface Env {
   EDGE_DB: D1Database;

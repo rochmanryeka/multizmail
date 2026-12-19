@@ -10,7 +10,8 @@ export interface ReplyTemplate {
   updatedAt: string;
 }
 
-const STORAGE_KEY = 'multibiz-reply-templates-v1';
+const STORAGE_KEY = 'zvmail-reply-templates-v1';
+const LEGACY_STORAGE_KEY = 'multibiz-reply-templates-v1';
 
 export function sanitizeTemplateHtml(raw: string): string {
   if (!raw.trim()) return '';
@@ -50,7 +51,7 @@ export function stripSignatureBlock(html: string): string {
 
 export function loadReplyTemplates(): ReplyTemplate[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(LEGACY_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];

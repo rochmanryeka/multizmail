@@ -40,7 +40,7 @@ import {
   type ThreadListResponse,
   type ThreadSummaryDTO,
   type UpsertProviderInput,
-} from '@multibiz/shared';
+} from '@zvmail/shared';
 import { deleteBlob, getBlob, putBlob, resolveStorageMode } from './blobs.js';
 import {
   createSessionToken,
@@ -55,6 +55,7 @@ import {
   verifySessionToken,
 } from './crypto.js';
 import { checkDomainDnsCloud } from './dns.js';
+import { ensureConfiguredDomainD1 } from './domain-config.js';
 import {
   backupWorkspaceMetadataToDrive,
   deleteDriveSyncConfig,
@@ -702,10 +703,12 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
     return next();
   });
 
-  // --- Businesses & Identities ---
+  // --- Single-Domain & Identities ---
 
-  app.get('/api/businesses', async (c) => {
-    const bizRes = await c.env.DB.prepare(
+  async function loadAllBusinesses(env: CloudEnv): Promise<BusinessDTO[]> {
+    await ensureConfiguredDomainD1(env);
+
+    const bizRes = await env.DB.prepare(
       `SELECT b.*,
         COALESCE((SELECT SUM(t.unread_count) FROM threads t WHERE t.business_id = b.id AND t.folder = 'inbox'), 0) AS unread_count
        FROM businesses b
@@ -721,7 +724,7 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       unread_count: number;
     }>();
 
-    const idRes = await c.env.DB.prepare(
+    const idRes = await env.DB.prepare(
       `SELECT * FROM identities ORDER BY is_default DESC, created_at ASC`,
     ).all<{
       id: string;
@@ -734,7 +737,7 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       is_default: number;
     }>();
 
-    const provRes = await c.env.DB.prepare(`SELECT * FROM outbound_providers`).all<{
+    const provRes = await env.DB.prepare(`SELECT * FROM outbound_providers`).all<{
       id: string;
       business_id: string;
       provider_type: ProviderType;
@@ -764,10 +767,10 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
 
     const provByBiz = new Map<string, OutboundProviderSummaryDTO>();
     for (const p of provRes.results ?? []) {
-      provByBiz.set(p.business_id, await summarizeProvider(p, c.env.APP_MASTER_KEY));
+      provByBiz.set(p.business_id, await summarizeProvider(p, env.APP_MASTER_KEY));
     }
 
-    const items: BusinessDTO[] = (bizRes.results ?? []).map((b) => ({
+    return (bizRes.results ?? []).map((b) => ({
       id: b.id,
       name: b.name,
       slug: b.slug,
@@ -779,11 +782,128 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
       identities: idsByBiz.get(b.id) ?? [],
       provider: provByBiz.get(b.id) ?? null,
     }));
+  }
 
+  app.get('/api/domain', async (c) => {
+    const items = await loadAllBusinesses(c.env);
+    const domain = items.find((b) => !b.isSystem) ?? null;
+    return c.json({ domain });
+  });
+
+  app.put('/api/domain', async (c) => {
+    const raw = await readJsonBody(c.req.raw);
+    if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+
+    await ensureConfiguredDomainD1(c.env);
+    const existing = await c.env.DB.prepare(
+      `SELECT id, name, domain, color, is_active FROM businesses WHERE is_system = 0 ORDER BY created_at ASC LIMIT 1`,
+    ).first<{ id: string; name: string; domain: string; color: string; is_active: number }>();
+
+    if (existing) {
+      const parsed = updateBusinessSchema.safeParse(raw.data);
+      if (!parsed.success) {
+        return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+      }
+      const d = parsed.data;
+      try {
+        await c.env.DB.prepare(
+          `UPDATE businesses
+           SET name = ?, domain = ?, color = ?, is_active = ?,
+               updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+           WHERE id = ?`,
+        )
+          .bind(
+            d.name ?? existing.name,
+            d.domain ?? existing.domain,
+            d.color ?? existing.color,
+            d.isActive !== undefined ? (d.isActive ? 1 : 0) : existing.is_active,
+            existing.id,
+          )
+          .run();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg.includes('UNIQUE')) {
+          return c.json({ error: 'CONFLICT', message: 'Domain already exists' }, 409);
+        }
+        return c.json({ error: 'INTERNAL_ERROR', message: 'Failed to update domain' }, 500);
+      }
+      const items = await loadAllBusinesses(c.env);
+      const updated = items.find((b) => b.id === existing.id) ?? null;
+      return c.json({ domain: updated });
+    }
+
+    const parsed = createBusinessSchema.safeParse(raw.data);
+    if (!parsed.success) {
+      return c.json({ error: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+    }
+    const d = parsed.data;
+    const bizId = `biz_${crypto.randomUUID()}`;
+    const slug = d.slug ?? slugify(d.name);
+
+    try {
+      await c.env.DB.prepare(
+        `INSERT INTO businesses (id, name, slug, domain, color, is_active, is_system)
+         VALUES (?, ?, ?, ?, ?, 1, 0)`,
+      )
+        .bind(bizId, d.name, slug, d.domain, d.color)
+        .run();
+
+      if (d.defaultIdentity) {
+        const idId = `id_${crypto.randomUUID()}`;
+        await c.env.DB.prepare(
+          `INSERT INTO identities (
+            id, business_id, email, display_name, reply_to,
+            signature_html, signature_text, is_default
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
+        )
+          .bind(
+            idId,
+            bizId,
+            d.defaultIdentity.email,
+            d.defaultIdentity.displayName,
+            d.defaultIdentity.replyTo ?? null,
+            d.defaultIdentity.signatureHtml,
+            d.defaultIdentity.signatureText,
+          )
+          .run();
+      }
+
+      if (d.provider) {
+        await saveEncryptedProviderD1(c.env, bizId, d.provider);
+      }
+
+      const items = await loadAllBusinesses(c.env);
+      const created = items.find((b) => b.id === bizId) ?? null;
+      return c.json({ domain: created }, 201);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('UNIQUE')) {
+        return c.json({ error: 'CONFLICT', message: 'Slug, domain, or email already exists' }, 409);
+      }
+      return c.json({ error: 'INTERNAL_ERROR', message: 'Failed to configure domain' }, 500);
+    }
+  });
+
+  app.get('/api/businesses', async (c) => {
+    const items = await loadAllBusinesses(c.env);
     return c.json({ items });
   });
 
   app.post('/api/businesses', async (c) => {
+    await ensureConfiguredDomainD1(c.env);
+    const existingPrimary = await c.env.DB.prepare(
+      `SELECT id FROM businesses WHERE is_system = 0 LIMIT 1`,
+    ).first<{ id: string }>();
+    if (existingPrimary) {
+      return c.json(
+        {
+          error: 'SINGLE_DOMAIN_ONLY',
+          message: 'zvmail supports a single domain. Update your existing domain configuration instead.',
+        },
+        409,
+      );
+    }
+
     const raw = await readJsonBody(c.req.raw);
     if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
     const parsed = createBusinessSchema.safeParse(raw.data);
@@ -1131,7 +1251,7 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
           to: [{ address: parsed.data.testEmail }],
           cc: [],
           bcc: [],
-          subject: `MultiZmail Cloud Test — ${biz.name}`,
+          subject: `zvmail Cloud Test — ${biz.name}`,
           html: `<p>Hello! This is an anti-spam deliverability test email from <strong>${escapeHtmlText(biz.name)}</strong> (${escapeHtmlText(biz.domain)}) running on Cloudflare Free Tier.</p>`,
           text: `Hello! This is an anti-spam deliverability test email from ${biz.name} (${biz.domain}) running on Cloudflare Free Tier.`,
           references: [],
@@ -2771,7 +2891,7 @@ export function createCloudApp(fetchImpl: typeof fetch = fetch) {
         headers,
       });
     }
-    return c.text('MultiZmail Cloud Webmail API', 200);
+    return c.text('zvmail Cloud Webmail API', 200);
   });
 
   return app;

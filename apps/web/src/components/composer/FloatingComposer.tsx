@@ -18,7 +18,7 @@ import type {
   BusinessDTO,
   EmailAddress,
   SendEmailRequest,
-} from '@multibiz/shared';
+} from '@zvmail/shared';
 import { api } from '../../lib/api.js';
 import { formatBytes } from '../../lib/format.js';
 import { extractEmailAddresses, RecipientField } from './RecipientField.js';
@@ -150,8 +150,6 @@ export function FloatingComposer(props: FloatingComposerProps) {
     b.identities.map((id) => ({ business: b, identity: id })),
   );
   const activeEntry = allIdentities.find((e) => e.identity.id === identityId);
-  const switchedBusiness =
-    Boolean(initial.originalBusinessId) && businessId !== initial.originalBusinessId;
 
   // Auto-save draft every 3 seconds when user edits
   useEffect(() => {
@@ -431,13 +429,6 @@ export function FloatingComposer(props: FloatingComposerProps) {
           }`}
         >
           <div className="flex min-w-0 items-center gap-2">
-            {activeEntry && (
-              <span
-                className="h-2 w-2 shrink-0 rounded-full"
-                style={{ backgroundColor: activeEntry.business.color }}
-                title={activeEntry.business.name}
-              />
-            )}
             <span className="truncate text-[13px] font-semibold text-[var(--ink-primary)]">
               {subject.trim() || (initial.mode === 'new' ? 'New Message' : 'Reply')}
             </span>
@@ -505,33 +496,18 @@ export function FloatingComposer(props: FloatingComposerProps) {
                     onChange={(e) => handleIdentityChange(e.target.value)}
                     className="w-full appearance-none truncate bg-transparent pr-6 text-[13px] text-[var(--ink-primary)] outline-none cursor-pointer"
                   >
-                    {businesses
-                      .filter((b) => b.identities.length > 0)
-                      .map((biz) => (
-                        <optgroup
-                          key={biz.id}
-                          label={`${biz.name} (${biz.domain})`}
-                          className="bg-[var(--surface-canvas)] text-[var(--ink-primary)]"
-                        >
-                          {biz.identities.map((id) => (
-                            <option
-                              key={id.id}
-                              value={id.id}
-                              className="bg-[var(--surface-canvas)] text-[var(--ink-primary)]"
-                            >
-                              {id.displayName} &lt;{id.email}&gt;
-                            </option>
-                          ))}
-                        </optgroup>
-                      ))}
+                    {allIdentities.map(({ identity }) => (
+                      <option
+                        key={identity.id}
+                        value={identity.id}
+                        className="bg-[var(--surface-canvas)] text-[var(--ink-primary)]"
+                      >
+                        {identity.displayName} &lt;{identity.email}&gt;
+                      </option>
+                    ))}
                   </select>
                   <ChevronDown className="pointer-events-none absolute right-0 h-3.5 w-3.5 text-[var(--ink-muted)]" />
                 </div>
-                {switchedBusiness && (
-                  <span className="shrink-0 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
-                    Different business
-                  </span>
-                )}
               </div>
 
               {/* To recipient chips */}
@@ -741,8 +717,6 @@ export function FloatingComposer(props: FloatingComposerProps) {
                 </button>
 
                 <TemplatesPopover
-                  businessId={businessId}
-                  businessName={activeEntry?.business.name ?? 'Workspace'}
                   currentSubject={subject}
                   currentBodyHtml={bodyHtml}
                   currentBodyText={bodyText}

@@ -49,6 +49,13 @@ const app = createApp({
   sseHub,
   outboundRouter,
   sendQueue,
+  domainSeed: config.MAIL_DOMAIN
+    ? {
+        domain: config.MAIL_DOMAIN,
+        name: config.MAIL_NAME || undefined,
+        defaultEmail: config.MAIL_DEFAULT_EMAIL || undefined,
+      }
+    : undefined,
 });
 
 syncManager.start();
@@ -61,7 +68,7 @@ const server = serve(
     port: config.PORT,
   },
   (info) => {
-    console.log(`[multibiz-server] listening on http://${info.address}:${info.port}`);
+    console.log(`[zvmail-server] listening on http://${info.address}:${info.port}`);
   },
 );
 

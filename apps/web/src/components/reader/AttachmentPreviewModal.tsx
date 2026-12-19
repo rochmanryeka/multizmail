@@ -9,7 +9,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import type { AttachmentDTO } from '@multibiz/shared';
+import type { AttachmentDTO } from '@zvmail/shared';
 import { formatBytes } from '../../lib/format.js';
 
 const PREVIEWABLE_IMAGE_MIMES = new Set([

@@ -31,10 +31,10 @@ export function LoginScreen({ onLogin }: LoginScreenProps) {
         <div className="mb-6 flex flex-col items-center text-center">
           <ZmailLogo size={42} className="mb-3 shrink-0" />
           <h1 className="text-[22px] font-normal tracking-tight text-[var(--ink-primary)]">
-            Sign in to MultiZmail
+            Sign in to zvmail
           </h1>
           <p className="mt-1 text-[13px] text-[var(--ink-muted)]">
-            Enter your workspace password to continue
+            Enter your password to continue
           </p>
         </div>
 

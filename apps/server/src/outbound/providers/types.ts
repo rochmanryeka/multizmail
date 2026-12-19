@@ -1,4 +1,4 @@
-import type { CustomHttpPayloadFormat } from '@multibiz/shared';
+import type { CustomHttpPayloadFormat } from '@zvmail/shared';
 import type { BuiltOutboundEmail } from '../mime-builder.js';
 
 export interface SmtpProviderConfig {

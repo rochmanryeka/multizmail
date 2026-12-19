@@ -1,6 +1,6 @@
 import dns from 'node:dns/promises';
 import nodemailer from 'nodemailer';
-import { isPrivateOrLocalHost } from '@multibiz/shared';
+import { isPrivateOrLocalHost } from '@zvmail/shared';
 import { formatEmailAddress, type BuiltOutboundEmail } from '../mime-builder.js';
 import type { ProviderSendResult, SmtpProviderConfig } from './types.js';
 

@@ -40,7 +40,7 @@ function Restrict-PathToCurrentUser([string]$TargetPath) {
 Restrict-PathToCurrentUser $BackupDir
 
 $timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
-$stageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("multibiz-backup-" + [System.Guid]::NewGuid().ToString("N"))
+$stageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("zvmail-backup-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 Restrict-PathToCurrentUser $stageDir
 
@@ -79,7 +79,7 @@ db.backup(process.argv[2]).then(() => db.close()).catch((e) => { console.error(e
     }
   }
 
-  $archivePath = Join-Path (Resolve-Path $BackupDir).Path "multibiz-backup-$timestamp.zip"
+  $archivePath = Join-Path (Resolve-Path $BackupDir).Path "zvmail-backup-$timestamp.zip"
   Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $archivePath -Force
   Restrict-PathToCurrentUser $archivePath
   Write-Host "Backup created: $archivePath"
